@@ -171,11 +171,6 @@ class XSTop()(implicit p: Parameters) extends BaseXSSoc() with HasSoCParameter
       })
     }
 
-    FileRegisters.add("dts", dts)
-    FileRegisters.add("graphml", graphML)
-    FileRegisters.add("json", json)
-    FileRegisters.add("plusArgs", freechips.rocketchip.util.PlusArgArtefacts.serialize_cHeader())
-
     val dma = socMisc.map(m => IO(Flipped(new VerilogAXI4Record(m.dma.elts.head.params))))
     val peripheral = IO(new VerilogAXI4Record(misc.peripheral.elts.head.params))
     val memory = IO(new VerilogAXI4Record(misc.memory.elts.head.params))
@@ -294,7 +289,7 @@ class XSTop()(implicit p: Parameters) extends BaseXSSoc() with HasSoCParameter
       // Modules are reset one by one
       // reset ----> SYNC --> {SoCMisc, L3 Cache, Cores}
       val resetChain = Seq(Seq(misc.module) ++ l3cacheOpt.map(_.module) ++ core_with_l2.map(_.module))
-      ResetGen(resetChain, reset_sync, !debugOpts.ResetGen)
+      ResetGen(resetChain, reset_sync, None, !debugOpts.ResetGen)
     }
 
   }
@@ -325,5 +320,10 @@ object TopMain extends App {
     DifftestModule.finish("XiangShan", false)
   }
 
+  FileRegisters.add("dts", soc.dts)
+  FileRegisters.add("graphml", soc.graphML)
+  FileRegisters.add("json", soc.json)
+  FileRegisters.add("plusArgs", freechips.rocketchip.util.PlusArgArtefacts.serialize_cHeader())
+  utility.mbist.MbistFileManager.write()
   FileRegisters.write(fileDir = "./build", filePrefix = "XSTop.")
 }
