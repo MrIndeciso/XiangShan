@@ -542,6 +542,8 @@ class TlbMbmcBundle(implicit p: Parameters) extends MbmcStruct {
 }
 
 class TlbCsrBundle(implicit p: Parameters) extends XSBundle {
+  val revimapRoot57 = Option.when(EnableRevimap)(UInt(44.W))
+  val ecpt = Option.when(EnableEcpt)(Vec(4, new xiangshan.cache.mmu.EcptWayDescriptor))
   val satp = new TlbSatpBundle()
   val vsatp = new TlbSatpBundle()
   val hgatp = new TlbHgatpBundle()
@@ -669,17 +671,25 @@ class DistributedCSRUpdateReq(implicit p: Parameters) extends XSBundle {
 }
 
 class AddrTransType(implicit p: Parameters) extends XSBundle {
-  val bare, sv39, sv39x4, sv48, sv48x4 = Bool()
+  val bare, sv39, sv39x4, sv48, sv48x4, sv57, sv64, revimap55 = Bool()
 
   def checkAccessFault(target: UInt): Bool = bare && target(XLEN - 1, PAddrBits).orR
   def checkPageFault(target: UInt): Bool =
     sv39 && target(XLEN - 1, 39) =/= VecInit.fill(XLEN - 39)(target(38)).asUInt ||
-    sv48 && target(XLEN - 1, 48) =/= VecInit.fill(XLEN - 48)(target(47)).asUInt
+    sv48 && target(XLEN - 1, 48) =/= VecInit.fill(XLEN - 48)(target(47)).asUInt ||
+    sv57 && target(XLEN - 1, 57) =/= Fill(XLEN - 57, target(56)) ||
+    revimap55 && target(XLEN - 1, 55) =/= Fill(XLEN - 55, target(54))
   def checkGuestPageFault(target: UInt): Bool =
     sv39x4 && target(XLEN - 1, 41).orR || sv48x4 && target(XLEN - 1, 50).orR
 
-  def shouldBeSext: Bool = sv39 || sv48
-  def shouldBeZext: Bool = bare || sv39x4 || sv48x4
+  def shouldBeSext: Bool = sv39 || sv48 || sv57
+  def shouldBeZext: Bool = bare || sv39x4 || sv48x4 || sv64
+  def withHostMode(mode: UInt, enabled: Bool): this.type = {
+    revimap55 := (RevimapPageBits == 16).B && enabled && mode === 12.U
+    sv57 := enabled && (mode === 10.U || mode === 12.U)
+    sv64 := enabled && (mode === 11.U || mode === 13.U)
+    this
+  }
 }
 
 object AddrTransType {
@@ -692,7 +702,7 @@ object AddrTransType {
                             _.sv39 -> sv39.B,
                             _.sv39x4 -> sv39x4.B,
                             _.sv48 -> sv48.B,
-                            _.sv48x4 -> sv48x4.B)
+                            _.sv48x4 -> sv48x4.B, _.sv57 -> false.B, _.sv64 -> false.B, _.revimap55 -> false.B)
 
   def apply(bare: Bool, sv39: Bool, sv39x4: Bool, sv48: Bool, sv48x4: Bool)(implicit p: Parameters): AddrTransType = {
     val addrTransType = Wire(new AddrTransType)
@@ -701,6 +711,9 @@ object AddrTransType {
     addrTransType.sv39x4 := sv39x4
     addrTransType.sv48 := sv48
     addrTransType.sv48x4 := sv48x4
+    addrTransType.sv57 := false.B
+    addrTransType.sv64 := false.B
+    addrTransType.revimap55 := false.B
     addrTransType
   }
 }

@@ -104,7 +104,7 @@ class TrapEntryHSEventModule(implicit val p: Parameters) extends Module with CSR
     sv48 = satp.MODE === SatpMode.Sv48,
     sv39x4 = false.B,
     sv48x4 = false.B
-  )
+  ).withHostMode(satp.MODE.asUInt, true.B)
 
   out := DontCare
 

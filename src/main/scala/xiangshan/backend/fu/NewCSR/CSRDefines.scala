@@ -168,9 +168,11 @@ object CSRDefines {
     val Sv48 = Value(9.U)
     val Sv57 = Value(10.U)
     val Sv64 = Value(11.U) // Reserved for page-based 64-bit virtual addressing
+    val Revimap57 = Value(12.U)
+    val Revimap64 = Value(13.U)
 
-    // XiangShan only support Sv39 & Sv48 Page
-    override def isLegal(enumeration: CSREnumType): Bool = enumeration.isOneOf(Bare, Sv39, Sv48)
+    // XiangShan supports Sv39, Sv48 & Sv57 Page
+    override def isLegal(enumeration: CSREnumType): Bool = enumeration.isOneOf(Bare, Sv39, Sv48, Sv57, Sv64, Revimap57, Revimap64)
   }
 
   object HgatpMode extends CSREnum with WARLApply {
@@ -179,7 +181,7 @@ object CSRDefines {
     val Sv48x4 = Value(9.U)
     val Sv57x4 = Value(10.U)
 
-    // XiangShan only support Sv39 & Sv48 Page
+    // XiangShan supports Sv39x4, Sv48x4 & Sv57x4 Page
     override def isLegal(enumeration: CSREnumType): Bool = enumeration.isOneOf(Bare, Sv39x4, Sv48x4)
   }
 

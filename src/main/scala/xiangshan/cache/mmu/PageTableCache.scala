@@ -126,6 +126,15 @@ class PtwCacheReq(implicit p: Parameters) extends PtwBundle {
   val hptwId = UInt(log2Up(l2tlbParams.llptwsize).W)
 }
 
+/** A validated host translation, already normalized to the native leaf format.
+  * Raw custom table lines / ECPT buckets must never enter the native PWC. */
+class HostLeafRefill(implicit p: Parameters) extends PtwBundle {
+  val vpn = UInt(vpnLen.W)
+  val asid = UInt(asidLen.W)
+  val pte = UInt(XLEN.W)
+  val level = UInt(log2Up(Level + 1).W)
+}
+
 class PtwCacheIO()(implicit p: Parameters) extends MMUIOBaseBundle with HasPtwConst {
   val req = Flipped(DecoupledIO(new PtwCacheReq()))
   val resp = DecoupledIO(new Bundle {
@@ -171,6 +180,7 @@ class PtwCacheIO()(implicit p: Parameters) extends MMUIOBaseBundle with HasPtwCo
       })
     }
   })
+  val hostLeaf = Option.when(EnableRevimap)(Flipped(Decoupled(new HostLeafRefill)))
   val refill = Flipped(ValidIO(new Bundle {
     val ptes = UInt(blockBits.W)
     val levelOH = new Bundle {
@@ -211,8 +221,14 @@ class PtwCacheIO()(implicit p: Parameters) extends MMUIOBaseBundle with HasPtwCo
 class PtwCache()(implicit p: Parameters) extends XSModule with HasPtwConst with HasPerfEvents {
   val io = IO(new PtwCacheIO)
   val ecc = Code.fromString(l2tlbParams.ecc)
-  val l1EntryType = new PTWEntriesWithEcc(ecc, num = PtwL1SectorSize, tagLen = PtwL1TagLen, level = 1, hasPerm = false, ReservedBits = l2tlbParams.l1ReservedBits)
-  val l0EntryType = new PTWEntriesWithEcc(ecc, num = PtwL0SectorSize, tagLen = PtwL0TagLen, level = 0, hasPerm = true, ReservedBits = l2tlbParams.l0ReservedBits)
+  // Keep the existing four SRAM data slices as tag widths grow. Padding affects
+  // only reserved storage bits, never sets, ways, tag comparisons, or PTE data.
+  def alignedEntry(num: Int, tagLen: Int, level: Int, hasPerm: Boolean, reserved: Int): PTWEntriesWithEcc = {
+    (0 until 16).iterator.map(pad => new PTWEntriesWithEcc(ecc, num, tagLen, level, hasPerm, reserved + pad))
+      .find(_.getWidth % 4 == 0).getOrElse(throw new IllegalArgumentException("Cannot align PTW cache entry"))
+  }
+  val l1EntryType = alignedEntry(PtwL1SectorSize, PtwL1TagLen, 1, false, l2tlbParams.l1ReservedBits)
+  val l0EntryType = alignedEntry(PtwL0SectorSize, PtwL0TagLen, 0, true, l2tlbParams.l0ReservedBits)
 
   // use two additional regs to record corresponding cache entry whether via bitmap check
   // 32（l0nSets）* 8 (l0nWays) * 8 (tlbcontiguous)
@@ -228,6 +244,8 @@ class PtwCache()(implicit p: Parameters) extends XSModule with HasPtwConst with 
   val refill_h = io.refill.bits.req_info_dup.map(a => Mux(a.s2xlate === allStage, onlyStage1, a.s2xlate))
   val flush_dup = sfence_dup.zip(io.csr_dup).map(f => f._1.valid || f._2.satp.changed || f._2.vsatp.changed || f._2.hgatp.changed)
   val flush = flush_dup(0)
+  def nonNativeHost(vpn: UInt, stage: UInt): Bool = EnableRevimap.B && stage === noS2xlate &&
+    HostTranslation.isRevimap(io.csr_dup(0).satp.mode) && !HostTranslation.canonical(vpn, 48)
 
   // when refill, refuce to accept new req
   val rwHarzad = if (sramSinglePort) io.refill.valid else false.B
@@ -337,6 +355,9 @@ class PtwCache()(implicit p: Parameters) extends XSModule with HasPtwConst with 
   val sp = Reg(Vec(l2tlbParams.spSize, new PtwEntry(tagLen = SPTagLen, hasPerm = true, hasLevel = true, hasNapot = true)))
   val spv = RegInit(0.U(l2tlbParams.spSize.W))
   val spg = Reg(UInt(l2tlbParams.spSize.W))
+  // Reuse the existing SP capacity; distinguish normalized host leaves from
+  // native radix entries, including guest translations of the same VPN.
+  val spHost = Option.when(EnableRevimap)(RegInit(0.U(l2tlbParams.spSize.W)))
   val spasids = sp.map(_.asid)
   val spvmids = sp.map(_.vmid)
   val sph = Reg(Vec(l2tlbParams.spSize, UInt(2.W)))
@@ -552,7 +573,7 @@ class PtwCache()(implicit p: Parameters) extends XSModule with HasPtwConst with 
     val vVec_delay = RegEnable(vVec_req, stageReq.fire)
     val hVec_delay = RegEnable(hVec_req, stageReq.fire)
     val hitVec_delay = VecInit(data_resp.zip(vVec_delay.asBools).zip(hVec_delay).map { case ((wayData, v), h) =>
-      wayData.entries.hit(delay_vpn, io.csr_dup(0).satp.asid, io.csr_dup(0).vsatp.asid, io.csr_dup(0).hgatp.vmid, s2xlate = delay_h =/= noS2xlate) && v && (delay_h === h)})
+      wayData.entries.hit(delay_vpn, io.csr_dup(0).satp.asid, io.csr_dup(0).vsatp.asid, io.csr_dup(0).hgatp.vmid, s2xlate = delay_h =/= noS2xlate) && v && (delay_h === h) && !nonNativeHost(delay_vpn, delay_h)})
 
     // check hit and ecc
     val check_vpn = stageCheck(0).bits.req_info.vpn
@@ -622,9 +643,16 @@ class PtwCache()(implicit p: Parameters) extends XSModule with HasPtwConst with 
   // super page
   val spreplace = ReplacementPolicy.fromString(l2tlbParams.spReplacer, l2tlbParams.spSize)
   val (spHit, spHitData, spPre, spValid, spJmpBitmapCheck) = {
-    val hitVecT = sp.zipWithIndex.map { case (e, i) => e.hit(vpn_search, io.csr_dup(0).satp.asid, io.csr_dup(0).vsatp.asid, io.csr_dup(0).hgatp.vmid, allType = true, s2xlate = h_search =/= noS2xlate) && spv(i) && (sph(i) === h_search) }
+    val hitVecT = sp.zipWithIndex.map { case (e, i) => e.hit(vpn_search, io.csr_dup(0).satp.asid, io.csr_dup(0).vsatp.asid, io.csr_dup(0).hgatp.vmid, allType = true, s2xlate = h_search =/= noS2xlate) && spv(i) && (sph(i) === h_search) &&
+      (spHost.map(_(i)).getOrElse(false.B) === nonNativeHost(vpn_search, h_search)) }
     val hitVec = hitVecT.map(RegEnable(_, stageReq.fire))
-    val hitData = ParallelPriorityMux(hitVec zip sp)
+    // Snapshot the matched payload on the lookup edge. A simultaneous refill
+    // may replace its way before stageDelay consumes the registered hit vector.
+    val hitData = if (EnableRevimap) {
+      RegEnable(ParallelPriorityMux(hitVecT zip sp), stageReq.fire)
+    } else {
+      ParallelPriorityMux(hitVec zip sp)
+    }
     val ishptw = RegEnable(stageReq.bits.isHptwReq, stageReq.fire)
     val s2x_info = RegEnable(stageReq.bits.req_info.s2xlate, stageReq.fire)
     val jmp_bitmap_check  = WireInit(false.B)
@@ -804,7 +832,12 @@ class PtwCache()(implicit p: Parameters) extends XSModule with HasPtwConst with 
   }
   io.resp.bits.stage1.pteidx := UIntToOH(idx).asBools
   io.resp.bits.stage1.not_super := Mux(resp_res.l0.hit, true.B, false.B)
-  io.resp.bits.stage1.not_merge := false.B
+  // A single ECPT 4KiB result must not manufacture translations for the
+  // other seven subpages of a sector. NAPOT/superpages retain their coverage.
+  val hostSinglePage = nonNativeHost(stageResp.bits.req_info.vpn, stageResp.bits.req_info.s2xlate) &&
+    resp_res.sp.hit && resp_res.sp.level === 0.U && resp_res.sp.n === 0.U
+  io.resp.bits.stage1.not_merge := hostSinglePage
+  when (hostSinglePage) { io.resp.bits.stage1.not_super := true.B }
   io.resp.valid := stageResp.valid
   XSError(stageResp.valid && resp_res.l0.hit && resp_res.sp.hit, "normal page and super page both hit")
 
@@ -1042,6 +1075,7 @@ class PtwCache()(implicit p: Parameters) extends XSModule with HasPtwConst with 
     spv := spv | spRfOH
     spg := spg & ~spRfOH | Mux(memPte(0).perm.g, spRfOH, 0.U)
     sph(spRefillIdx) := refill_h(0)
+    spHost.foreach(_ := spHost.get & ~spRfOH)
     if (HasBitmapCheck) {updateSpBitmapReg(spBitmapReg, TranVec(~spRfOH))}
 
     for (i <- 0 until l2tlbParams.spSize) {
@@ -1050,6 +1084,22 @@ class PtwCache()(implicit p: Parameters) extends XSModule with HasPtwConst with 
   }
   XSDebug(spRefill, p"[sp refill] refillIdx:${spRefillIdx} refillEntry:${sp(spRefillIdx).genPtwEntry(refill.req_info_dup(0).vpn, Mux(refill.req_info_dup(0).s2xlate =/= noS2xlate, io.csr_dup(0).vsatp.asid, io.csr_dup(0).satp.asid), memSelData(0), refill.level_dup(0), refill_prefetch_dup(0))}\n")
   XSDebug(spRefill, p"[sp refill] spv:${Binary(spv)}->${Binary(spv | spRfOH)} spg:${Binary(spg)}->${Binary(spg & ~spRfOH | Mux(memPte(0).perm.g, spRfOH, 0.U))}\n")
+
+  if (EnableRevimap) {
+    // Share the SP write port. Backpressure the walker completion on a native
+    // refill conflict instead of dropping either translation.
+    val leaf = io.hostLeaf.get
+    leaf.ready := !spRefill && !flush
+    when (leaf.fire) {
+      sp(spRefillIdx).refill(leaf.bits.vpn, leaf.bits.asid, 0.U(vmidLen.W),
+        leaf.bits.pte, leaf.bits.level, false.B, true.B)
+      spreplace.access(spRefillIdx)
+      spv := spv | spRfOH
+      spg := spg & ~spRfOH | Mux(leaf.bits.pte.asTypeOf(new PteBundle).perm.g, spRfOH, 0.U)
+      sph(spRefillIdx) := noS2xlate
+      spHost.get := spHost.get | spRfOH
+    }
+  }
 
   val l1eccFlush = resp_res.l1.ecc && stageResp_valid_1cycle_dup(0) // RegNext(l1eccError, init = false.B)
   val l0eccFlush = resp_res.l0.ecc && stageResp_valid_1cycle_dup(1) // RegNext(l0eccError, init = false.B)
@@ -1262,6 +1312,14 @@ class PtwCache()(implicit p: Parameters) extends XSModule with HasPtwConst with 
           l3v.map(_ := l3v.get & ~(l3hhit & l3vmidhit))
         }
       }
+    }
+  }
+
+  if (EnableRevimap) {
+    // Custom root / ECPT descriptor writes propagate satp.changed. They must
+    // also invalidate completed translations, including global entries.
+    when (io.csr_dup(0).satp.changed || io.csr_dup(0).vsatp.changed || io.csr_dup(0).hgatp.changed) {
+      spv := 0.U
     }
   }
 

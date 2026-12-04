@@ -1881,6 +1881,8 @@ class MemBlockInlinedImp(outer: MemBlockInlined) extends LazyModuleImp(outer)
     val satpNone = satp.mode === 0.U
     val satpSv39 = satp.mode === 8.U
     val satpSv48 = satp.mode === 9.U
+    val satpSv57 = satp.mode === 10.U || satp.mode === 12.U
+    val satpSv64 = satp.mode === 11.U || satp.mode === 13.U
 
     val vsatpNone = vsatp.mode === 0.U
     val vsatpSv39 = vsatp.mode === 8.U
@@ -1906,6 +1908,8 @@ class MemBlockInlinedImp(outer: MemBlockInlined) extends LazyModuleImp(outer)
       (!isVirt && (mode =/= CSRConst.ModeM) && satpSv48)
     val useSv39x4Addr = isVirt && vsatpNone && hgatpSv39x4
     val useSv48x4Addr = isVirt && vsatpNone && hgatpSv48x4
+    val useSv57Addr = !isVirt && mode =/= CSRConst.ModeM && satpSv57
+    val useSv64Addr = !isVirt && mode =/= CSRConst.ModeM && satpSv64
 
     val bareAddr   = ZeroExt(vaddr(PAddrBits - 1, 0), XLEN)
     val sv39Addr   = SignExt(vaddr.take(39), XLEN)
@@ -1921,6 +1925,8 @@ class MemBlockInlinedImp(outer: MemBlockInlined) extends LazyModuleImp(outer)
         (useSv48Addr)   -> sv48Addr,
         (useSv39x4Addr) -> sv39x4Addr,
         (useSv48x4Addr) -> sv48x4Addr,
+        useSv57Addr -> SignExt(vaddr.take(57 min vaddr.getWidth), XLEN),
+        useSv64Addr -> ZeroExt(vaddr, XLEN),
       ))
     } .otherwise {
       ExceptionVa := vaddr

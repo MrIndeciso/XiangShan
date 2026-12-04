@@ -135,7 +135,7 @@ class NewCSR(implicit val p: Parameters) extends Module
     })
     val fromRob = Input(new Bundle {
       val trap = ValidIO(new Bundle {
-        val pc = UInt(VaddrMaxWidth.W)
+        val pc = UInt(VAddrMaxBits.W)
         val pcGPA = UInt(PAddrBitsMax.W)
         val instr = UInt(InstWidth.W)
         val trapVec = UInt(64.W)
@@ -196,6 +196,8 @@ class NewCSR(implicit val p: Parameters) extends Module
     })
     // tlb
     val tlb = Output(new Bundle {
+      val revimapRoot57 = Option.when(EnableRevimap)(UInt(44.W))
+      val ecpt = Option.when(EnableEcpt)(Vec(4, new xiangshan.cache.mmu.EcptWayDescriptor))
       val satpASIDChanged = Bool()
       val vsatpASIDChanged = Bool()
       val hgatpVMIDChanged = Bool()
@@ -321,6 +323,12 @@ class NewCSR(implicit val p: Parameters) extends Module
     indCSRMap ++
     pmpCSRMap ++
     pmaCSRMap
+
+  if (EnableRevimap) {
+    val existingMaps = Seq(machineLevelCSRMap, hypervisorCSRMap, virtualSupervisorCSRMap,
+      unprivilegedCSRMap, debugCSRMap, aiaCSRMap, customCSRMap, indCSRMap, pmpCSRMap, pmaCSRMap)
+    for (csr <- revimapCSRMods) require(!existingMaps.exists(_.contains(csr.addr)), s"Research CSR collision at ${csr.addr.toHexString}")
+  }
 
   val csrMods: Seq[CSRModule[_]] =
     machineLevelCSRMods ++
@@ -947,6 +955,10 @@ class NewCSR(implicit val p: Parameters) extends Module
     resetSatp := Cat(Seq(satp, vsatp, hgatp).map(_.addr.U === addr)).orR && wenLegalReg // write to satp will cause the pipeline be flushed
   }
 
+  if (EnableRevimap) {
+    when (revimapCSRMods.map(_.addr.U === addr).reduce(_ || _) && wenLegalReg) { resetSatp := true.B }
+  }
+
   val floatStatusOnOff = mstatus.w.wen && (
     mstatus.w.wdataFields.FS === ContextStatus.Off && mstatus.regOut.FS =/= ContextStatus.Off ||
     mstatus.w.wdataFields.FS =/= ContextStatus.Off && mstatus.regOut.FS === ContextStatus.Off
@@ -1362,9 +1374,17 @@ class NewCSR(implicit val p: Parameters) extends Module
     privState.isVirtual && vsatp.regOut.MODE === SatpMode.Sv39
   io.status.instrAddrTransType.sv48 := !privState.isModeM && !privState.isVirtual && satp.regOut.MODE === SatpMode.Sv48 ||
     privState.isVirtual && vsatp.regOut.MODE === SatpMode.Sv48
+  io.status.instrAddrTransType.withHostMode(satp.regOut.MODE.asUInt, !privState.isModeM && !privState.isVirtual)
   io.status.instrAddrTransType.sv39x4 := privState.isVirtual && vsatp.regOut.MODE === SatpMode.Bare && hgatp.regOut.MODE === HgatpMode.Sv39x4
   io.status.instrAddrTransType.sv48x4 := privState.isVirtual && vsatp.regOut.MODE === SatpMode.Bare && hgatp.regOut.MODE === HgatpMode.Sv48x4
-  assert(PopCount(io.status.instrAddrTransType.asUInt) === 1.U, "Exactly one inst trans type should be asserted")
+  // revimap55 narrows the Sv57 transport mode; it is not another active mode.
+  val instructionModes = io.status.instrAddrTransType
+  assert(PopCount(VecInit(Seq(instructionModes.bare, instructionModes.sv39,
+    instructionModes.sv39x4, instructionModes.sv48, instructionModes.sv48x4,
+    instructionModes.sv57, instructionModes.sv64))) === 1.U,
+    "Exactly one inst trans type should be asserted")
+  assert(!instructionModes.revimap55 || instructionModes.sv57,
+    "The 55-bit Revimap qualifier requires the Sv57 transport mode")
 
   private val csrAccess = wenLegalReg || RegNext(ren)
 
@@ -1404,7 +1424,26 @@ class NewCSR(implicit val p: Parameters) extends Module
   toAIA.vsClaim := vstopei.w.wen
 
   // tlb
-  io.tlb.satpASIDChanged  := GatedValidRegNext(satp.w.wen  && satp .regOut.ASID =/=  satp.w.wdataFields.ASID)
+  val revimapWritten = if (EnableRevimap) revimapCSRMods.map(csr => csr.addr.U === addr).reduce(_ || _) && wenLegalReg else false.B
+  io.tlb.satpASIDChanged  := GatedValidRegNext((satp.w.wen && satp.regOut.asUInt =/= satp.w.wdataFields.asUInt) || revimapWritten)
+  if (EnableRevimap) {
+    io.tlb.revimapRoot57.get := revimapCSRMods(0).rdata(43, 0)
+  }
+  if (EnableEcpt) {
+    for (way <- 0 until 4) {
+      val regs = revimapCSRMods.slice(1 + way * 5, 6 + way * 5).map(_.rdata)
+      val d = io.tlb.ecpt.get(way)
+      d.oldPpn := regs(0)(43, 0)
+      d.newPpn := regs(1)(43, 0)
+      d.oldMask := regs(2)(31, 0)
+      d.newMask := regs(2)(63, 32)
+      d.oldSeed := regs(3)(31, 0)
+      d.newSeed := regs(3)(63, 32)
+      d.pointer := regs(4)(32, 0)
+      d.active := regs(4)(62)
+      d.resizing := regs(4)(63)
+    }
+  }
   io.tlb.vsatpASIDChanged := GatedValidRegNext(vsatp.w.wen && vsatp.regOut.ASID =/= vsatp.w.wdataFields.ASID)
   io.tlb.hgatpVMIDChanged := GatedValidRegNext(hgatp.w.wen && hgatp.regOut.VMID =/= hgatp.w.wdataFields.VMID)
   io.tlb.satp := satp.rdata
@@ -1513,7 +1552,9 @@ class NewCSR(implicit val p: Parameters) extends Module
     val isSv48: Bool =
       (isModeHS || isModeHU) &&  satp.regOut.MODE === SatpMode.Sv48 ||
       (isModeVS || isModeVU) && vsatp.regOut.MODE === SatpMode.Sv48
-    val isBare = !isSv39 && !isSv48
+    val isSv57 = (isModeHS || isModeHU) && (satp.regOut.MODE === SatpMode.Sv57 || satp.regOut.MODE === SatpMode.Revimap57)
+    val isSv64 = (isModeHS || isModeHU) && (satp.regOut.MODE === SatpMode.Sv64 || satp.regOut.MODE === SatpMode.Revimap64)
+    val isBare = !isSv39 && !isSv48 && !isSv57 && !isSv64
     val sv39PC = SignExt(trapPC.take(39), XLEN)
     val sv48PC = SignExt(trapPC.take(48), XLEN)
     val barePC = ZeroExt(trapPC.take(PAddrBits), XLEN)
@@ -1521,6 +1562,9 @@ class NewCSR(implicit val p: Parameters) extends Module
     val exceptionPC = Mux1H(Seq(
       isSv39 -> sv39PC,
       isSv48 -> sv48PC,
+      isSv57 -> (if (HostVAddrBits >= 57) Mux(satp.regOut.MODE === SatpMode.Revimap57,
+        SignExt(trapPC.take(RevimapMiddleBits), XLEN), SignExt(trapPC.take(57), XLEN)) else 0.U(XLEN.W)),
+      isSv64 -> ZeroExt(trapPC, XLEN),
       isBare -> barePC,
     ))
 

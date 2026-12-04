@@ -212,12 +212,10 @@ trait VirtualSupervisorLevel { self: NewCSR with SupervisorLevel with Hypervisor
     //
     // We treat all circumstances as if V=1. That is if vsatp is written with an unsupported MODE,
     // the entire write has no effect; no fields in satp are modified.
-    when(wen && wdata.MODE.isLegal) {
+    val supportedMode = wdata.MODE === SatpMode.Bare || wdata.MODE === SatpMode.Sv39 || wdata.MODE === SatpMode.Sv48
+    when(wen && supportedMode) {
       reg := wdata
       reg.PPN := wdata.PPN & effectivePPNMask
-    }.elsewhen(wen && !v && !wdata.MODE.isLegal) {
-      reg.PPN := wdata.PPN & effectivePPNMask
-      reg.ASID := wdata.ASID
     }.otherwise {
       reg := reg
     }

@@ -75,6 +75,8 @@ case class XSCoreParameters
   GPAddrBitsSv39x4: Int = 41,
   VAddrBitsSv48: Int = 48,
   GPAddrBitsSv48x4: Int = 50,
+  VAddrBitsSv57: Int = 57,
+  GPAddrBitsSv57x4: Int = 59,
   HasFPU: Boolean = true,
   HasVPU: Boolean = true,
   HasCustomCSRCacheOp: Boolean = true,
@@ -92,6 +94,11 @@ case class XSCoreParameters
   EnableJal: Boolean = false,
   EnableFauFTB: Boolean = true,
   EnableSv48: Boolean = true,
+  EnableSv57: Boolean = false,
+  HostVAddrBits: Int = 48,
+  EnableRevimap: Boolean = false,
+  RevimapPageBits: Int = 21, // 16: three 13-bit levels; 21: two 18-bit levels
+  EnableEcpt: Boolean = false,
   UbtbGHRLength: Int = 4,
   // HistoryLength: Int = 512,
   EnableGHistDiff: Boolean = true,
@@ -603,6 +610,15 @@ trait HasXSParameter {
   def HasCExtension = coreParams.HasCExtension
   def HasHExtension = coreParams.HasHExtension
   def EnableSv48 = coreParams.EnableSv48
+  def EnableSv57 = coreParams.EnableSv57
+  def HostVAddrBits = coreParams.HostVAddrBits
+  def EnableRevimap = coreParams.EnableRevimap
+  def RevimapPageBits = coreParams.RevimapPageBits
+  def RevimapIndexBits = if (RevimapPageBits == 16) 13 else 18
+  def RevimapLevels = if (RevimapPageBits == 16) 3 else 2
+  def RevimapMiddleBits = RevimapPageBits + RevimapIndexBits * RevimapLevels
+  def EnableEcpt = coreParams.EnableEcpt
+  def HostWalkSources = if (EnableEcpt) 4 else 1
   def HasDiv = coreParams.HasDiv
   def HasIcache = coreParams.HasICache
   def HasDcache = coreParams.HasDCache
@@ -610,6 +626,7 @@ trait HasXSParameter {
   def PAddrBitsMax = coreParams.PAddrBitsMax
   def GPAddrBitsSv39x4 = coreParams.GPAddrBitsSv39x4
   def GPAddrBitsSv48x4 = coreParams.GPAddrBitsSv48x4
+  def GPAddrBitsSv57x4 = coreParams.GPAddrBitsSv57x4
   def GPAddrBits = {
     if (EnableSv48)
       coreParams.GPAddrBitsSv48x4
@@ -617,25 +634,11 @@ trait HasXSParameter {
       coreParams.GPAddrBitsSv39x4
   }
   def VAddrBits = {
-    if (HasHExtension) {
-      if (EnableSv48)
-        coreParams.GPAddrBitsSv48x4
-      else
-        coreParams.GPAddrBitsSv39x4
-    } else {
-      if (EnableSv48)
-        coreParams.VAddrBitsSv48
-      else
-        coreParams.VAddrBitsSv39
-    }
+    HostVAddrBits max (if (HasHExtension) GPAddrBits else 0)
   } // VAddrBits is Virtual Memory addr bits
 
   def VAddrMaxBits = {
-    if(EnableSv48) {
-      coreParams.VAddrBitsSv48 max coreParams.GPAddrBitsSv48x4
-    } else {
-      coreParams.VAddrBitsSv39 max coreParams.GPAddrBitsSv39x4
-    }
+    VAddrBits
   }
 
   def AsidLength = coreParams.AsidLength

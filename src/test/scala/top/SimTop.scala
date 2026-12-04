@@ -58,6 +58,18 @@ class SimTop(implicit p: Parameters) extends Module {
   val simAXIMem = Module(l_simAXIMem.module)
   l_simAXIMem.io_axi4.elements.head._2 :<>= soc.memory.viewAs[AXI4Bundle].waiveAll
 
+  if (sys.env.get("REVIMAP_LATENCY_TRACE").contains("1")) {
+    val measurementCycle = RegInit(0.U(64.W))
+    measurementCycle := measurementCycle + 1.U
+    val measuredMemory = soc.memory.viewAs[AXI4Bundle]
+    when (measuredMemory.ar.fire) {
+      printf(p"XLAT DRAM_REQ cycle=$measurementCycle id=${measuredMemory.ar.bits.id} addr=0x${Hexadecimal(measuredMemory.ar.bits.addr)} len=${measuredMemory.ar.bits.len}\n")
+    }
+    when (measuredMemory.r.fire && measuredMemory.r.bits.last) {
+      printf(p"XLAT DRAM_RESP cycle=$measurementCycle id=${measuredMemory.r.bits.id}\n")
+    }
+  }
+
   soc.io.clock := clock
   soc.io.reset := (reset.asBool || soc.io.debug_reset).asAsyncReset
   soc.io.extIntrs := simMMIO.io.interrupt.intrVec

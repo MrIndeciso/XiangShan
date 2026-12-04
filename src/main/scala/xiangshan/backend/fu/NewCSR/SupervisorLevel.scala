@@ -137,7 +137,12 @@ trait SupervisorLevel { self: NewCSR with MachineLevel =>
     val ppnMask = ZeroExt(Fill(PPNLength, 1.U(1.W)).take(PAddrBits - PageOffsetWidth), PPNLength)
     // If satp is written with an unsupported MODE,
     // the entire write has no effect; no fields in satp are modified.
-    when (wen && wdata.MODE.isLegal) {
+    val supportedMode = wdata.MODE === SatpMode.Bare || wdata.MODE === SatpMode.Sv39 ||
+      wdata.MODE === SatpMode.Sv48 || (EnableSv57.B && wdata.MODE === SatpMode.Sv57) ||
+      ((HostVAddrBits == 64).B && wdata.MODE.asUInt === 11.U) ||
+      (EnableRevimap.B && wdata.MODE.asUInt === 12.U) ||
+      (EnableEcpt.B && wdata.MODE.asUInt === 13.U)
+    when (wen && supportedMode) {
       reg.MODE := wdata.MODE
       reg.ASID := wdata.ASID
       reg.PPN := wdata.PPN & ppnMask
@@ -178,6 +183,12 @@ trait SupervisorLevel { self: NewCSR with MachineLevel =>
 
   val scontext = Module(new CSRModule("Scontext", new ScontextBundle)).setAddr(CSRs.scontext)
 
+  // Supervisor custom read/write range; no registers in configurations that do not use them.
+  val revimapCSRMods = if (EnableRevimap) {
+    Seq.tabulate(if (EnableEcpt) 21 else 1)(i =>
+      Module(new CSRModule(s"Revimap$i")).setAddr(0x5e0 + i))
+  } else Seq.empty
+
   val supervisorLevelCSRMods: Seq[CSRModule[_]] = Seq(
     sie,
     stvec,
@@ -196,7 +207,7 @@ trait SupervisorLevel { self: NewCSR with MachineLevel =>
     sstateen2,
     sstateen3,
     scontext,
-  )
+  ) ++ revimapCSRMods
 
   val supervisorLevelCSRMap: SeqMap[Int, (CSRAddrWriteBundle[_], UInt)] = SeqMap(
     CSRs.sstatus -> (mstatus.wAliasSstatus, mstatus.sstatusRdata),

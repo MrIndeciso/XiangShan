@@ -57,7 +57,7 @@ class SretEventModule(implicit p: Parameters) extends Module with CSREventBase {
            nextPrivState.isVirtual && vsatp.MODE === SatpMode.Sv48,
     sv39x4 = nextPrivState.isVirtual && vsatp.MODE === SatpMode.Bare && hgatp.MODE === HgatpMode.Sv39x4,
     sv48x4 = nextPrivState.isVirtual && vsatp.MODE === SatpMode.Bare && hgatp.MODE === HgatpMode.Sv48x4
-  )
+  ).withHostMode(satp.MODE.asUInt, !nextPrivState.isModeM && !nextPrivState.isVirtual)
 
   private val sretInM     = in.privState.isModeM
   private val sretInHS    = in.privState.isModeHS

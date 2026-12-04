@@ -239,7 +239,7 @@ class TlbSectorEntry(pageNormal: Boolean, pageSuper: Boolean)(implicit p: Parame
 
   def wbhit(data: PtwRespS2, asid: UInt, vmid: UInt, nSets: Int = 1, ignoreAsid: Boolean = false, s2xlate: UInt): Bool = {
     val s1vpn = data.s1.entry.tag
-    val s2vpn = data.s2.entry.tag(vpnLen - 1, sectortlbwidth)
+    val s2vpn = data.s2.entry.tag.pad(vpnLen)(vpnLen - 1, sectortlbwidth)
     val wb_vpn = Mux(s2xlate === onlyStage2, s2vpn, s1vpn)
     val vpn = Cat(wb_vpn, 0.U(sectortlbwidth.W))
     val asid_hit = if (ignoreAsid) true.B else (this.asid === asid)
@@ -355,12 +355,8 @@ class TlbSectorEntry(pageNormal: Boolean, pageSuper: Boolean)(implicit p: Parame
 
   def genPPN(saveLevel: Boolean = false, valid: Bool = false.B)(vpn: UInt) : UInt = {
     val inner_level = level.getOrElse(0.U)
-    val ppn_res = Cat(ppn(sectorppnLen - 1, vpnnLen * 3 - sectortlbwidth),
-      Mux(inner_level >= "b11".U , vpn(vpnnLen * 3 - 1, vpnnLen * 2), ppn(vpnnLen * 3 - sectortlbwidth - 1, vpnnLen * 2 - sectortlbwidth)),
-      Mux(inner_level >= "b10".U , vpn(vpnnLen * 2 - 1, vpnnLen), ppn(vpnnLen * 2 - sectortlbwidth - 1, vpnnLen - sectortlbwidth)),
-      Mux(inner_level >= "b01".U , vpn(vpnnLen - 1, 0),
-        // inner_level == "b00".U (4KB), need to check whether n is 0
-        Mux(n === 0.U, Cat(ppn(vpnnLen - sectortlbwidth - 1, 0), ppn_low(vpn(sectortlbwidth - 1, 0))), Cat(ppn(vpnnLen - sectortlbwidth - 1, pteNapotBits - sectortlbwidth), vpn(pteNapotBits - 1, 0)))))
+    val stored = Cat(ppn, ppn_low(vpn(sectortlbwidth - 1, 0)))
+    val ppn_res = HostTranslation.pagePpn(stored, vpn, inner_level, n =/= 0.U)
 
     if (saveLevel)
       RegEnable(ppn_res, valid)
@@ -706,11 +702,10 @@ class PteBundle(implicit p: Parameters) extends PtwBundle{
   }
 
   def unaligned(level: UInt) = {
-    isLeaf() &&
-      !(level === 0.U ||
-        level === 1.U && ppn(vpnnLen-1,   0) === 0.U ||
-        level === 2.U && ppn(vpnnLen*2-1, 0) === 0.U ||
-        level === 3.U && ppn(vpnnLen*3-1, 0) === 0.U)
+    val aligned = MuxLookup(level, false.B)((0 to Level).map { l =>
+      l.U -> (if (l == 0) true.B else getPPN()((l * vpnnLen min ptePPNLen) - 1, 0) === 0.U)
+    })
+    isLeaf() && !aligned
   }
 
   def isLeaf() = {
@@ -845,23 +840,7 @@ class PtwEntry(tagLen: Int, hasPerm: Boolean = false, hasLevel: Boolean = false,
     val vmid_hit = Mux(s2xlate, (this.vmid.getOrElse(0.U) === vmid), true.B)
     if (allType) {
       require(hasLevel)
-      val tag_match = Wire(Vec(4, Bool())) // 512GB, 1GB, 2MB or 4KB(including SVNapot), not parameterized here
-      when (n.getOrElse(0.U) =/= 0.U) {
-        tag_match(0) := tag(vpnnLen - 1, pteNapotBits) === vpn(vpnnLen - 1, pteNapotBits)
-      } .otherwise {
-        tag_match(0) := tag(vpnnLen - 1, 0) === vpn(vpnnLen - 1, 0)
-      }
-      for (i <- 1 until 3) {
-        tag_match(i) := tag(vpnnLen * (i + 1) - 1, vpnnLen * i) === vpn(vpnnLen * (i + 1) - 1, vpnnLen * i)
-      }
-      tag_match(3) := tag(tagLen - 1, vpnnLen * 3) === vpn(tagLen - 1, vpnnLen * 3)
-
-      val level_match = MuxLookup(level.getOrElse(0.U), false.B)(Seq(
-        3.U -> tag_match(3),
-        2.U -> (tag_match(3) && tag_match(2)),
-        1.U -> (tag_match(3) && tag_match(2) && tag_match(1)),
-        0.U -> (tag_match(3) && tag_match(2) && tag_match(1) && tag_match(0)))
-      )
+      val level_match = HostTranslation.pageTagMatch(tag, vpn, level.getOrElse(0.U), napot = n.getOrElse(0.U) =/= 0.U)
 
       asid_hit && vmid_hit && level_match
     } else {
@@ -1100,31 +1079,12 @@ class HptwResp(implicit p: Parameters) extends PtwBundle {
   }
 
   def genPPNS2(vpn: UInt): UInt = {
-    MuxLookup(entry.level.get, 0.U)(Seq(
-      3.U -> Cat(entry.ppn(entry.ppn.getWidth - 1, vpnnLen * 3), vpn(vpnnLen * 3 - 1, 0)),
-      2.U -> Cat(entry.ppn(entry.ppn.getWidth - 1, vpnnLen * 2), vpn(vpnnLen * 2 - 1, 0)),
-      1.U -> Cat(entry.ppn(entry.ppn.getWidth - 1, vpnnLen), vpn(vpnnLen - 1, 0)),
-      0.U -> Mux(entry.n.getOrElse(0.U) === 0.U, entry.ppn(entry.ppn.getWidth - 1, 0), Cat(entry.ppn(entry.ppn.getWidth - 1, pteNapotBits), vpn(pteNapotBits - 1, 0)))
-    ))
+    HostTranslation.pagePpn(entry.ppn, vpn, entry.level.get, entry.n.getOrElse(0.U) =/= 0.U)
   }
 
   def hit(gvpn: UInt, vmid: UInt): Bool = {
     val vmid_hit = this.entry.vmid.getOrElse(0.U) === vmid
-    val tag_match = Wire(Vec(Level + 1, Bool()))
-    tag_match(0) := Mux(entry.n.getOrElse(0.U) === 0.U,
-      entry.tag(vpnnLen - 1, 0) === gvpn(vpnnLen - 1, 0),
-      entry.tag(vpnnLen - 1, pteNapotBits) === gvpn(vpnnLen - 1, pteNapotBits))
-    for (i <- 1 until Level) {
-      tag_match(i) := entry.tag(vpnnLen * (i + 1)  - 1, vpnnLen * i) === gvpn(vpnnLen * (i + 1)  - 1, vpnnLen * i)
-    }
-    tag_match(Level) := entry.tag(gvpnLen - 1, vpnnLen * Level) === gvpn(gvpnLen - 1, vpnnLen * Level)
-
-    val level_match = MuxLookup(entry.level.getOrElse(0.U), false.B)(Seq(
-      3.U -> tag_match(3),
-      2.U -> (tag_match(3) && tag_match(2)),
-      1.U -> (tag_match(3) && tag_match(2) && tag_match(1)),
-      0.U -> (tag_match(3) && tag_match(2) && tag_match(1) && tag_match(0)))
-    )
+    val level_match = HostTranslation.pageTagMatch(entry.tag, gvpn, entry.level.getOrElse(0.U), napot = entry.n.getOrElse(0.U) =/= 0.U)
 
     vmid_hit && level_match
   }
@@ -1141,12 +1101,7 @@ class PtwSectorResp(implicit p: Parameters) extends PtwBundle {
 
 
   def genPPN(vpn: UInt): UInt = {
-    MuxLookup(entry.level.get, 0.U)(Seq(
-      3.U -> Cat(entry.ppn(entry.ppn.getWidth - 1, vpnnLen * 3 - sectortlbwidth), vpn(vpnnLen * 3 - 1, 0)),
-      2.U -> Cat(entry.ppn(entry.ppn.getWidth - 1, vpnnLen * 2 - sectortlbwidth), vpn(vpnnLen * 2 - 1, 0)),
-      1.U -> Cat(entry.ppn(entry.ppn.getWidth - 1, vpnnLen - sectortlbwidth), vpn(vpnnLen - 1, 0)),
-      0.U -> Mux(entry.n.getOrElse(0.U) === 0.U, Cat(entry.ppn(entry.ppn.getWidth - 1, 0), ppn_low(vpn(sectortlbwidth - 1, 0))), Cat(entry.ppn(entry.ppn.getWidth - 1, pteNapotBits - sectortlbwidth), vpn(pteNapotBits - 1, 0))))
-    )
+    HostTranslation.pagePpn(Cat(entry.ppn, ppn_low(vpn(sectortlbwidth - 1, 0))), vpn, entry.level.get, entry.n.getOrElse(0.U) =/= 0.U)
   }
 
    def genGVPN(vpn: UInt): UInt = {
@@ -1169,21 +1124,7 @@ class PtwSectorResp(implicit p: Parameters) extends PtwBundle {
     val asid_hit = if (ignoreAsid) true.B else (this.entry.asid === asid)
     val vmid_hit = Mux(s2xlate, this.entry.vmid.getOrElse(0.U) === vmid, true.B)
 
-    val tag_match = Wire(Vec(Level + 1, Bool()))
-    tag_match(0) := Mux(entry.n.getOrElse(0.U) === 0.U,
-      entry.tag(vpnnLen - sectortlbwidth - 1, 0) === vpn(vpnnLen - 1, sectortlbwidth),
-      entry.tag(vpnnLen - sectortlbwidth - 1, pteNapotBits - sectortlbwidth) === vpn(vpnnLen - 1, pteNapotBits))
-    for (i <- 1 until Level) {
-      tag_match(i) := entry.tag(vpnnLen * (i + 1) - sectortlbwidth - 1, vpnnLen * i - sectortlbwidth) === vpn(vpnnLen * (i + 1) - 1, vpnnLen * i)
-    }
-    tag_match(Level) := entry.tag(sectorvpnLen - 1, vpnnLen * Level - sectortlbwidth) === vpn(vpnLen - 1, vpnnLen * Level)
-
-    val level_match = MuxLookup(entry.level.getOrElse(0.U), false.B)(Seq(
-      3.U -> tag_match(3),
-      2.U -> (tag_match(3) && tag_match(2)),
-      1.U -> (tag_match(3) && tag_match(2) && tag_match(1)),
-      0.U -> (tag_match(3) && tag_match(2) && tag_match(1) && tag_match(0)))
-    )
+    val level_match = HostTranslation.pageTagMatch(entry.tag, vpn, entry.level.getOrElse(0.U), sector = sectortlbwidth, napot = entry.n.getOrElse(0.U) =/= 0.U)
 
     val isSuperPage = entry.level.getOrElse(0.U) =/= 0.U || entry.n.getOrElse(0.U) =/= 0.U
     val addr_low_hit = Mux(isSuperPage, true.B, valididx(vpn(sectortlbwidth - 1, 0)))
@@ -1228,14 +1169,7 @@ class PtwMergeResp(implicit p: Parameters) extends PtwBundle {
   def genPPN(): UInt = {
     val idx = OHToUInt(pteidx)
     val tag = Cat(entry(idx).tag, idx(sectortlbwidth - 1, 0))
-    MuxLookup(entry(idx).level.get, 0.U)(Seq(
-      3.U -> Cat(entry(idx).ppn(entry(idx).ppn.getWidth - 1, vpnnLen * 3 - sectortlbwidth), tag(vpnnLen * 3 - 1, 0)),
-      2.U -> Cat(entry(idx).ppn(entry(idx).ppn.getWidth - 1, vpnnLen * 2 - sectortlbwidth), tag(vpnnLen * 2 - 1, 0)),
-      1.U -> Cat(entry(idx).ppn(entry(idx).ppn.getWidth - 1, vpnnLen - sectortlbwidth), tag(vpnnLen - 1, 0)),
-      0.U -> Mux(entry(idx).n.getOrElse(0.U) === 0.U,
-        Cat(entry(idx).ppn(entry(idx).ppn.getWidth - 1, 0), entry(idx).ppn_low),
-        Cat(entry(idx).ppn(entry(idx).ppn.getWidth - 1, pteNapotBits - sectortlbwidth), tag(pteNapotBits - 1, 0))))
-    )
+    HostTranslation.pagePpn(Cat(entry(idx).ppn, entry(idx).ppn_low), tag, entry(idx).level.get, entry(idx).n.getOrElse(0.U) =/= 0.U)
   }
 }
 
@@ -1260,16 +1194,9 @@ class PtwRespS2(implicit p: Parameters) extends PtwBundle {
       noS2xlate -> s1.entry.level.getOrElse(0.U)
     ))
     val s1tag = Cat(s1.entry.tag, OHToUInt(s1.pteidx))
-    val s1_vpn = MuxLookup(level, s1tag)(Seq(
-      3.U -> Cat(s1.entry.tag(sectorvpnLen - 1, vpnnLen * 3 - sectortlbwidth), vpn(vpnnLen * 3 - 1, 0)),
-      2.U -> Cat(s1.entry.tag(sectorvpnLen - 1, vpnnLen * 2 - sectortlbwidth), vpn(vpnnLen * 2 - 1, 0)),
-      1.U -> Cat(s1.entry.tag(sectorvpnLen - 1, vpnnLen - sectortlbwidth), vpn(vpnnLen - 1, 0)))
-    )
-    val s2_vpn = MuxLookup(level, s2.entry.tag)(Seq(
-      3.U -> Cat(s2.entry.tag(gvpnLen - 1, vpnnLen * 3), vpn(vpnnLen * 3 - 1, 0)),
-      2.U -> Cat(s2.entry.tag(gvpnLen - 1, vpnnLen * 2), vpn(vpnnLen * 2 - 1, 0)),
-      1.U -> Cat(s2.entry.tag(gvpnLen - 1, vpnnLen), vpn(vpnnLen - 1, 0)))
-    )
+    val s1_vpn = HostTranslation.pagePpn(s1tag, vpn, level)
+    val s2_vpn = HostTranslation.pagePpn(s2.entry.tag, vpn, level)
+
     Mux(s2xlate === onlyStage2, s2_vpn, s1_vpn)
   }
 
@@ -1293,21 +1220,7 @@ class PtwRespS2(implicit p: Parameters) extends PtwBundle {
       (s1.entry.n.getOrElse(0.U) =/= 0.U && s2.entry.n.getOrElse(0.U) =/= 0.U)
     val n = Mux(this.s2xlate === onlyStage1, s1.entry.n.getOrElse(0.U), allStage_n)
 
-    val tag_match = Wire(Vec(Level + 1, Bool()))
-    tag_match(0) := Mux(n === 0.U,
-      vpn(vpnnLen - 1, 0) === s1vpn(vpnnLen - 1, 0),
-      vpn(vpnnLen - 1, pteNapotBits) === s1vpn(vpnnLen - 1, pteNapotBits))
-    for (i <- 1 until Level) {
-      tag_match(i) := vpn(vpnnLen * (i + 1) - 1, vpnnLen * i) === s1vpn(vpnnLen * (i + 1) - 1, vpnnLen * i)
-    }
-    tag_match(Level) := vpn(vpnLen - 1, vpnnLen * Level) === s1vpn(vpnLen - 1, vpnnLen * Level)
-
-    val level_match = MuxLookup(level, false.B)(Seq(
-      3.U -> tag_match(3),
-      2.U -> (tag_match(3) && tag_match(2)),
-      1.U -> (tag_match(3) && tag_match(2) && tag_match(1)),
-      0.U -> (tag_match(3) && tag_match(2) && tag_match(1) && tag_match(0)))
-    )
+    val level_match = HostTranslation.pageTagMatch(s1vpn, vpn, level, napot = n =/= 0.U)
 
     val vpn_hit = level_match
     val vmid_hit = s1.entry.vmid.getOrElse(0.U) === vmid

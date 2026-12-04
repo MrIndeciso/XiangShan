@@ -92,7 +92,7 @@ case class L2TLBParameters
 )
 
 trait HasTlbConst extends HasXSParameter {
-  val Level = if (EnableSv48) 3 else 2
+  val Level = if (EnableSv57) 4 else if (EnableSv48) 3 else 2
 
   val offLen  = 12
   val ppnLen  = PAddrBits - offLen
@@ -140,6 +140,7 @@ trait HasTlbConst extends HasXSParameter {
 
   def Sv39 = "h8".U
   def Sv48 = "h9".U
+  def Sv57 = "hA".U
 
   def Sv39x4 = "h8".U
   def Sv48x4 = "h9".U
@@ -234,9 +235,9 @@ trait HasPtwConst extends HasTlbConst with MemoryOpConstants{
   val bPtwWidth = log2Up(PtwWidth)
   val bSourceWidth = log2Up(sourceWidth)
   // ptwl3: fully-associated
-  val PtwL3TagLen = if (EnableSv48) vpnnLen + extendVpnnBits else 0
+  val PtwL3TagLen = if (EnableSv48) vpnLen - 3 * vpnnLen else 0
   // ptwl2: fully-associated
-  val PtwL2TagLen = if (EnableSv48) vpnnLen * 2 + extendVpnnBits else vpnnLen + extendVpnnBits
+  val PtwL2TagLen = vpnLen - 2 * vpnnLen
 
   /* +-------+----------+-------------+
    * |  Tag  |  SetIdx  |  SectorIdx  |
@@ -248,7 +249,8 @@ trait HasPtwConst extends HasTlbConst with MemoryOpConstants{
   val PtwL1IdxLen = log2Up(PtwL1SetNum * PtwL1SectorSize)
   val PtwL1SectorIdxLen = log2Up(PtwL1SectorSize)
   val PtwL1SetIdxLen = log2Up(PtwL1SetNum)
-  val PtwL1TagLen = if (EnableSv48) vpnnLen * 3 - PtwL1IdxLen + extendVpnnBits else vpnnLen * 2 - PtwL1IdxLen + extendVpnnBits
+  // val PtwL1TagLen = if (EnableSv57) vpnnLen * 4 - PtwL1IdxLen + extendVpnnBits else if (EnableSv48) vpnnLen * 3 - PtwL1IdxLen + extendVpnnBits else vpnnLen * 2 - PtwL1IdxLen + extendVpnnBits
+  val PtwL1TagLen = vpnLen - vpnnLen - PtwL1IdxLen
 
   // ptwl0: 16-way group-associated
   val PtwL0SetNum = l2tlbParams.l0nSets
@@ -256,15 +258,18 @@ trait HasPtwConst extends HasTlbConst with MemoryOpConstants{
   val PtwL0IdxLen = log2Up(PtwL0SetNum * PtwL0SectorSize)
   val PtwL0SectorIdxLen = log2Up(PtwL0SectorSize)
   val PtwL0SetIdxLen = log2Up(PtwL0SetNum)
-  val PtwL0TagLen = if (EnableSv48) vpnnLen * 4 - PtwL0IdxLen + extendVpnnBits else vpnnLen * 3 - PtwL0IdxLen + extendVpnnBits
+  // val PtwL0TagLen = if (EnableSv57) vpnnLen * 5 - PtwL0IdxLen + extendVpnnBits else if (EnableSv48) vpnnLen * 4 - PtwL0IdxLen + extendVpnnBits else vpnnLen * 3 - PtwL0IdxLen + extendVpnnBits
+  val PtwL0TagLen = vpnLen - PtwL0IdxLen
 
   // super page, including 512GB, 1GB, 2MB page && Svnapot page
-  val SPTagLen = if (EnableSv48) vpnnLen * 4 + extendVpnnBits else vpnnLen * 3 + extendVpnnBits
+  // val SPTagLen = if (EnableSv57) vpnnLen * 5 + extendVpnnBits else if (EnableSv48) vpnnLen * 4 + extendVpnnBits else vpnnLen * 3 + extendVpnnBits
+  val SPTagLen = vpnLen
 
   // miss queue
   val MissQueueSize = l2tlbParams.ifilterSize + l2tlbParams.dfilterSize
-  val MemReqWidth = if (HasBitmapCheck) 2 *(l2tlbParams.llptwsize + 1 + 1) else (l2tlbParams.llptwsize + 1 + 1)
-  val HptwReqId = l2tlbParams.llptwsize + 1
+  val MemReqWidth = if (HasBitmapCheck) 2 *(l2tlbParams.llptwsize + (if (EnableSv57) 2 + HostWalkSources else 2)) else (l2tlbParams.llptwsize + (if (EnableSv57) 2 + HostWalkSources else 2))
+  val HptwReqId = l2tlbParams.llptwsize + (if (EnableSv57) 1 + HostWalkSources else 1)
+  val Ptw57ReqId = l2tlbParams.llptwsize + 1  // Only valid when EnableSv57
   val FsmReqID = l2tlbParams.llptwsize
   val bMemID = log2Up(MemReqWidth)
 

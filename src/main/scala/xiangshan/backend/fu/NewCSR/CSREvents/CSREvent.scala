@@ -79,7 +79,8 @@ trait CSREventBase {
     vsatp: SatpBundle,
     hgatp: HgatpBundle,
     addr: UInt,
-  ) = {
+  )(implicit p: Parameters) = {
+    val middleBits = if (p(xiangshan.XSCoreParamsKey).RevimapPageBits == 16) 55 else 57
     require(addr.getWidth >= 50)
 
     val isBare =
@@ -92,6 +93,8 @@ trait CSREventBase {
     val isSv48 =
       transMode.isModeHSorHU &&  satp.MODE === SatpMode.Sv48 ||
       transMode.isVirtual    && vsatp.MODE === SatpMode.Sv48
+    val isSv57 = transMode.isModeHSorHU && (satp.MODE === SatpMode.Sv57 || satp.MODE === SatpMode.Revimap57)
+    val isSv64 = transMode.isModeHSorHU && (satp.MODE === SatpMode.Sv64 || satp.MODE === SatpMode.Revimap64)
     val isSv39x4 =
       transMode.isVirtual && vsatp.MODE === SatpMode.Bare && hgatp.MODE === HgatpMode.Sv39x4
     val isSv48x4 =
@@ -110,6 +113,9 @@ trait CSREventBase {
       isSv39x4 -> sv39x4Addr,
       isSv48   -> sv48Addr,
       isSv48x4 -> sv48x4Addr,
+      isSv57   -> Mux(satp.MODE === SatpMode.Revimap57,
+        SignExt(addr.take(middleBits min addr.getWidth), XLEN), SignExt(addr.take(57 min addr.getWidth), XLEN)),
+      isSv64   -> ZeroExt(addr, XLEN),
     ))
 
     trapAddr
@@ -118,7 +124,7 @@ trait CSREventBase {
 
 class TrapEntryEventInput(implicit val p: Parameters) extends Bundle with HasXSParameter {
   val causeNO = Input(new CauseBundle)
-  val trapPc = Input(UInt(VaddrMaxWidth.W))
+  val trapPc = Input(UInt(VAddrMaxBits.W))
   val trapPcGPA = Input(UInt(PAddrBitsMax.W))
   val trapInst = Input(ValidIO(UInt(InstWidth.W)))
   val fetchMalTval = Input(UInt(XLEN.W))

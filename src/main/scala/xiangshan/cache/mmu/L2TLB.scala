@@ -57,6 +57,28 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
     val ptwData = Output(Vec(4, UInt(64.W)))
   })
 
+  if (sys.env.get("REVIMAP_LATENCY_TRACE").contains("1")) {
+    val measurementCycle = RegInit(0.U(64.W))
+    measurementCycle := measurementCycle + 1.U
+    for (i <- 0 until PtwWidth) {
+      when (io.tlb(i).req(0).fire) {
+        printf(p"XLAT WALK_REQ port=${i.U} cycle=$measurementCycle vpn=0x${Hexadecimal(io.tlb(i).req(0).bits.vpn)} mode=${io.csr.tlb.satp.mode}\n")
+      }
+      when (io.tlb(i).resp.fire) {
+        printf(p"XLAT WALK_RESP port=${i.U} cycle=$measurementCycle tag=0x${Hexadecimal(io.tlb(i).resp.bits.s1.entry.tag)} level=${io.tlb(i).resp.bits.s1.entry.level.get} pf=${io.tlb(i).resp.bits.s1.pf} af=${io.tlb(i).resp.bits.s1.af}\n")
+      }
+    }
+    when (mem.a.fire) {
+      printf(p"XLAT PTMEM_REQ cycle=$measurementCycle id=${mem.a.bits.source} addr=0x${Hexadecimal(mem.a.bits.address)} size=${mem.a.bits.size}\n")
+    }
+    when (mem.d.fire) {
+      printf(p"XLAT PTMEM_RESP cycle=$measurementCycle id=${mem.d.bits.source} denied=${mem.d.bits.denied}\n")
+    }
+    when (io.sfence.valid) {
+      printf(p"XLAT WALK_FENCE cycle=$measurementCycle va=0x${Hexadecimal(io.sfence.bits.addr)} rs1=${io.sfence.bits.rs1} rs2=${io.sfence.bits.rs2}\n")
+    }
+  }
+
   /* Ptw processes multiple requests
    * Divide Ptw procedure into two stages: cache access ; mem access if cache miss
    *           miss queue itlb       dtlb
@@ -91,7 +113,8 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   val flush  = sfence_dup(0).valid || satp.changed || vsatp.changed || hgatp.changed
 
   val pmp = Module(new PMP())
-  val pmp_check = VecInit(Seq.fill(if (HasBitmapCheck) 4 else 3)(Module(new PMPChecker(lgMaxSize = 3, sameCycle = true)).io))
+  val pmpCheckerCount = (if (HasBitmapCheck) 1 else 0) + (if (EnableSv57) 1 else 0) + 3 // base 3: ptw, llptw, hptw
+  val pmp_check = Seq.tabulate(pmpCheckerCount)(i => Module(new PMPChecker(lgMaxSize = if (EnableEcpt && i == 3) 6 else 3, sameCycle = true)).io)
   pmp.io.distribute_csr := io.csr.distribute_csr
   if (HasBitmapCheck) {
     pmp_check.foreach(_.check_env.apply(csr_dup(0).mbmc.CMODE.asBool, ModeS, pmp.io.pmp, pmp.io.pma))
@@ -121,16 +144,17 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   val missQueue = Module(new L2TlbMissQueue)
   val cache = Module(new PtwCache)
   val ptw = Module(new PTW)
+  val ptw57 = Option.when(EnableSv57)(Module(new PTW57))
   val hptw = Module(new HPTW)
   val llptw = Module(new LLPTW)
   val blockmq = Module(new BlockHelper(3))
   val arb1 = Module(new Arbiter(new PtwReq, PtwWidth))
-  val arb2 = Module(new Arbiter(new L2TlbWithHptwIdBundle, ((if (l2tlbParams.enablePrefetch) 4 else 3) + (if(HasHExtension) 1 else 0))))
+  val arb2 = Module(new Arbiter(new L2TlbWithHptwIdBundle, ((if (l2tlbParams.enablePrefetch) 4 else 3) + (if(HasHExtension) 1 else 0) + (if(EnableSv57) 1 else 0))))
   val hptw_req_arb = Module(new Arbiter(new Bundle {
     val id = UInt(log2Up(l2tlbParams.llptwsize).W)
     val source = UInt(bSourceWidth.W)
     val gvpn = UInt(gvpnLen.W)
-  }, 2))
+  }, if (EnableSv57) 3 else 2))
   val hptw_resp_arb = Module(new Arbiter(new Bundle {
     val resp = new HptwResp()
     val id = UInt(log2Up(l2tlbParams.llptwsize).W)
@@ -144,10 +168,11 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
     val s2xlate = UInt(2.W)
     val s1 = new PtwMergeResp()
     val s2 = new HptwResp()
-  }, 3)).io)
+  }, if (EnableSv57) 4 else 3)).io)
   val outArbCachePort = 0
   val outArbFsmPort = 1
   val outArbMqPort = 2
+  val outArbPtw57Port = 3
 
   if (HasBitmapCheck) {
     // connect ptwcache and bitmap sleep-wakeup port
@@ -157,6 +182,7 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   // hptw arb input port
   val InHptwArbPTWPort = 0
   val InHptwArbLLPTWPort = 1
+  val InHptwArbPTW57Port = 2
   hptw_req_arb.io.in(InHptwArbPTWPort).valid := ptw.io.hptw.req.valid
   hptw_req_arb.io.in(InHptwArbPTWPort).bits.gvpn := ptw.io.hptw.req.bits.gvpn
   hptw_req_arb.io.in(InHptwArbPTWPort).bits.id := ptw.io.hptw.req.bits.id
@@ -169,12 +195,21 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   hptw_req_arb.io.in(InHptwArbLLPTWPort).bits.source := llptw.io.hptw.req.bits.source
   llptw.io.hptw.req.ready := hptw_req_arb.io.in(InHptwArbLLPTWPort).ready
 
+  if (EnableSv57) {
+    hptw_req_arb.io.in(InHptwArbPTW57Port).valid := ptw57.get.io.hptw.req.valid
+    hptw_req_arb.io.in(InHptwArbPTW57Port).bits.gvpn := ptw57.get.io.hptw.req.bits.gvpn
+    hptw_req_arb.io.in(InHptwArbPTW57Port).bits.id := ptw57.get.io.hptw.req.bits.id
+    hptw_req_arb.io.in(InHptwArbPTW57Port).bits.source := ptw57.get.io.hptw.req.bits.source
+    ptw57.get.io.hptw.req.ready := hptw_req_arb.io.in(InHptwArbPTW57Port).ready
+  }
+
   // arb2 input port
   val InArbHPTWPort = 0
   val InArbPTWPort = 1
   val InArbMissQueuePort = 2
   val InArbTlbPort = 3
   val InArbPrefetchPort = 4
+  val InArbPTW57Port = 5
   // NOTE: when cache out but miss and ptw doesnt accept,
   arb1.io.in <> VecInit(io.tlb.map(_.req(0)))
 
@@ -204,6 +239,15 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   arb2.io.in(InArbPTWPort).bits.isLLptw := false.B
   arb2.io.in(InArbPTWPort).bits.hptwId := DontCare
   ptw.io.llptw.ready := arb2.io.in(InArbPTWPort).ready
+
+  if (EnableSv57) {
+    arb2.io.in(InArbPTW57Port).valid := ptw57.get.io.llptw.valid
+    arb2.io.in(InArbPTW57Port).bits.req_info := ptw57.get.io.llptw.bits.req_info
+    arb2.io.in(InArbPTW57Port).bits.isHptwReq := false.B
+    arb2.io.in(InArbPTW57Port).bits.isLLptw := false.B
+    arb2.io.in(InArbPTW57Port).bits.hptwId := DontCare
+    ptw57.get.io.llptw.ready := arb2.io.in(InArbPTW57Port).ready
+  }
   block_decoupled(missQueue.io.out, arb2.io.in(InArbMissQueuePort), Mux(missQueue.io.out.bits.isLLptw, !llptw.io.in.ready, !ptw.io.req.ready))
 
   arb2.io.in(InArbTlbPort).valid := arb1.io.out.fire
@@ -251,17 +295,30 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   val toFsm_toLLPTW = if (HasBitmapCheck) cache.io.resp.bits.toFsm.bitmapCheck.get.toLLPTW else false.B
 
   val mq_arb = Module(new Arbiter(new L2TlbWithHptwIdBundle, 2))
-  mq_arb.io.in(0).valid := cache.io.resp.valid && !cache.io.resp.bits.hit &&
+  // Legacy Revimap tables have ordinary Sv48 geometry and retain the native
+  // walker, LLPTW, and complete/partial page-walk-cache hit paths.
+  val legacyRevimap = EnableRevimap.B && HostTranslation.legacyRevimap(cache.io.resp.bits.req_info.vpn, satp.mode)
+  val needPtw57 = EnableSv57.B && cache.io.resp.bits.req_info.s2xlate === noS2xlate &&
+    (satp.mode === 10.U || satp.mode === 11.U || (HostTranslation.isRevimap(satp.mode) && !legacyRevimap))
+  val selectedWalkerReady = if (EnableSv57) Mux(needPtw57, ptw57.get.io.req.ready, ptw.io.req.ready) else ptw.io.req.ready
+  val nonNativeFormat = EnableRevimap.B && cache.io.resp.bits.req_info.s2xlate === noS2xlate &&
+    HostTranslation.isRevimap(satp.mode) && !legacyRevimap
+  // PtwCache now namespaces validated custom/ECPT leaves. Partial native
+  // pointers remain ineligible for non-native table formats below.
+  val leafCacheHit = cache.io.resp.bits.hit
+  val nativeL1Hit = cache.io.resp.bits.toFsm.l1Hit && !nonNativeFormat
+  val nativeToLLPTW = toFsm_toLLPTW && !nonNativeFormat
+  mq_arb.io.in(0).valid := cache.io.resp.valid && !leafCacheHit &&
     !from_pre(cache.io.resp.bits.req_info.source) && !cache.io.resp.bits.isHptwReq && // hptw reqs are not sent to missqueue
     (cache.io.resp.bits.bypassed || (
-      (((!cache.io.resp.bits.toFsm.l1Hit && !toFsm_toLLPTW) || cache.io.resp.bits.toFsm.stage1Hit) && !cache.io.resp.bits.isHptwReq && (cache.io.resp.bits.isFirst || !ptw.io.req.ready)) // send to ptw, is first or ptw is busy;
-      || ((cache.io.resp.bits.toFsm.l1Hit || toFsm_toLLPTW) && !llptw.io.in.ready) // send to llptw, llptw is full
+      (((!nativeL1Hit && !nativeToLLPTW) || cache.io.resp.bits.toFsm.stage1Hit) && !cache.io.resp.bits.isHptwReq && (cache.io.resp.bits.isFirst || !selectedWalkerReady)) // send to ptw, is first or ptw is busy;
+      || ((nativeL1Hit || nativeToLLPTW) && !llptw.io.in.ready) // send to llptw, llptw is full
     ))
 
   mq_arb.io.in(0).bits.req_info :=  cache.io.resp.bits.req_info
   mq_arb.io.in(0).bits.isHptwReq := false.B
   mq_arb.io.in(0).bits.hptwId :=  DontCare
-  mq_arb.io.in(0).bits.isLLptw := cache.io.resp.bits.toFsm.l1Hit || toFsm_toLLPTW
+  mq_arb.io.in(0).bits.isLLptw := nativeL1Hit || nativeToLLPTW
   mq_arb.io.in(1).bits.req_info := llptw.io.cache.bits
   mq_arb.io.in(1).bits.isHptwReq := false.B
   mq_arb.io.in(1).bits.hptwId := DontCare
@@ -273,11 +330,11 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   missQueue.io.csr := csr_dup(5)
 
   blockmq.io.start := missQueue.io.out.fire
-  blockmq.io.enable := ptw.io.req.fire
+  blockmq.io.enable := ptw.io.req.fire || (if (EnableSv57) ptw57.get.io.req.fire else false.B)
 
   llptw.io.in.valid := cache.io.resp.valid &&
-    !cache.io.resp.bits.hit &&
-    (toFsm_toLLPTW || cache.io.resp.bits.toFsm.l1Hit) &&
+    !leafCacheHit &&
+    (nativeToLLPTW || nativeL1Hit) &&
     !cache.io.resp.bits.bypassed &&
     !cache.io.resp.bits.isHptwReq
   llptw.io.in.bits.req_info := cache.io.resp.bits.req_info
@@ -305,20 +362,21 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   cache.io.csr := csr_dup(2)
   cache.io.sfence_dup.zip(sfence_dup.drop(2).take(4)).map(s => s._1 := s._2)
   cache.io.csr_dup.zip(csr_dup.drop(2).take(3)).map(c => c._1 := c._2)
-  cache.io.resp.ready := MuxCase(mq_arb.io.in(0).ready || ptw.io.req.ready, Seq(
-    (!cache.io.resp.bits.hit && cache.io.resp.bits.isHptwReq) -> hptw.io.req.ready,
-    (cache.io.resp.bits.hit && cache.io.resp.bits.isHptwReq) -> hptw_resp_arb.io.in(HptwRespArbCachePort).ready,
-    cache.io.resp.bits.hit -> outReady(cache.io.resp.bits.req_info.source, outArbCachePort),
-    ((toFsm_toLLPTW || cache.io.resp.bits.toFsm.l1Hit) && !cache.io.resp.bits.bypassed && llptw.io.in.ready) -> llptw.io.in.ready,
+  cache.io.resp.ready := MuxCase(Mux(mq_arb.io.in(0).valid, mq_arb.io.in(0).ready, selectedWalkerReady), Seq(
+    (!leafCacheHit && cache.io.resp.bits.isHptwReq) -> hptw.io.req.ready,
+    (leafCacheHit && cache.io.resp.bits.isHptwReq) -> hptw_resp_arb.io.in(HptwRespArbCachePort).ready,
+    leafCacheHit -> outReady(cache.io.resp.bits.req_info.source, outArbCachePort),
+    ((nativeToLLPTW || nativeL1Hit) && !cache.io.resp.bits.bypassed && llptw.io.in.ready) -> llptw.io.in.ready,
     (cache.io.resp.bits.bypassed || cache.io.resp.bits.isFirst) -> mq_arb.io.in(0).ready
   ))
 
   // NOTE: missQueue req has higher priority
-  ptw.io.req.valid := cache.io.resp.valid && !cache.io.resp.bits.hit && !cache.io.resp.bits.toFsm.l1Hit &&
+  ptw.io.req.valid := cache.io.resp.valid && !leafCacheHit && !nativeL1Hit &&
     !cache.io.resp.bits.bypassed &&
     !cache.io.resp.bits.isFirst &&
     !cache.io.resp.bits.isHptwReq &&
-    !toFsm_toLLPTW
+    !nativeToLLPTW &&
+    !needPtw57
   ptw.io.req.bits.req_info := cache.io.resp.bits.req_info
   if (EnableSv48) {
     ptw.io.req.bits.l3Hit.get := cache.io.resp.bits.toFsm.l3Hit.get
@@ -335,7 +393,38 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   }
   ptw.io.sfence := sfence_dup(7)
   ptw.io.csr := csr_dup(6)
+  if (EnableRevimap) {
+    // Only legacy-region Revimap requests reach this walker. Reinterpret its
+    // host SATP mode locally; retain root, ASID, changed/fence signals, and
+    // guest VSATP/HGATP modes exactly as supplied.
+    when (HostTranslation.isRevimap(csr_dup(6).satp.mode)) {
+      ptw.io.csr.satp.mode := 9.U
+    }
+  }
   ptw.io.resp.ready := outReady(ptw.io.resp.bits.source, outArbFsmPort)
+  val ptw57LeafReady = if (EnableRevimap) !ptw57.get.io.resp.bits.hostLeaf.get.valid || cache.io.hostLeaf.get.ready else true.B
+  if (EnableRevimap) {
+    cache.io.hostLeaf.get.bits := ptw57.get.io.resp.bits.hostLeaf.get.bits
+    cache.io.hostLeaf.get.valid := ptw57.get.io.resp.valid && ptw57.get.io.resp.bits.hostLeaf.get.valid &&
+      outReady(ptw57.get.io.resp.bits.source, outArbPtw57Port)
+  }
+
+  // PTW57 connections for Sv57 support
+  if (EnableSv57) {
+    ptw57.get.io.req.valid := cache.io.resp.valid && !leafCacheHit && !nativeL1Hit &&
+      !cache.io.resp.bits.bypassed &&
+      !cache.io.resp.bits.isFirst &&
+      !cache.io.resp.bits.isHptwReq &&
+      !nativeToLLPTW &&
+      needPtw57
+    ptw57.get.io.req.bits.req_info := cache.io.resp.bits.req_info
+    ptw57.get.io.req.bits.l2Hit := cache.io.resp.bits.toFsm.l2Hit && !nonNativeFormat
+    ptw57.get.io.req.bits.l3Hit := cache.io.resp.bits.toFsm.l3Hit.getOrElse(false.B) && !nonNativeFormat
+    ptw57.get.io.req.bits.ppn := cache.io.resp.bits.toFsm.ppn
+    ptw57.get.io.sfence := sfence_dup(3)
+    ptw57.get.io.csr := csr_dup(3)
+    ptw57.get.io.resp.ready := outReady(ptw57.get.io.resp.bits.source, outArbPtw57Port) && ptw57LeafReady
+  }
 
   hptw.io.req.valid := cache.io.resp.valid && !cache.io.resp.bits.hit && cache.io.resp.bits.isHptwReq
   hptw.io.req.bits.gvpn := cache.io.resp.bits.req_info.vpn
@@ -369,11 +458,14 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   def from_ptw(id: UInt) = {
     id === l2tlbParams.llptwsize.U
   }
+  def from_ptw57(id: UInt) = {
+    id >= Ptw57ReqId.U && id < (Ptw57ReqId + HostWalkSources).U
+  }
   def from_hptw(id: UInt) = {
-    id === l2tlbParams.llptwsize.U + 1.U
+    id === l2tlbParams.llptwsize.U + (if (EnableSv57) (1 + HostWalkSources).U else 1.U)
   }
   def from_bitmap(id: UInt) = {
-    (id > l2tlbParams.llptwsize.U + 1.U) && (id < MemReqWidth.U)
+    (id > l2tlbParams.llptwsize.U + (if (EnableSv57) (1 + HostWalkSources).U else 1.U)) && (id < MemReqWidth.U)
   }
   val waiting_resp = RegInit(VecInit(Seq.fill(MemReqWidth)(false.B)))
   val flush_latch = RegInit(VecInit(Seq.fill(MemReqWidth)(false.B)))
@@ -392,16 +484,28 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   llptw_mem.flush_latch := flush_latch.take(l2tlbParams.llptwsize)
   llptw_mem.req_mask := waiting_resp.take(l2tlbParams.llptwsize)
   ptw.io.mem.mask := waiting_resp.apply(l2tlbParams.llptwsize)
-  hptw.io.mem.mask := waiting_resp.apply(l2tlbParams.llptwsize + 1)
-  if (HasBitmapCheck) {
-    bitmap.get.io.mem.req_mask := waiting_resp.slice(MemReqWidth - (l2tlbParams.llptwsize + 2), MemReqWidth)
+  if (EnableSv57) {
+    ptw57.get.io.mem.mask := waiting_resp(ptw57.get.io.mem.req.bits.id)
+    ptw57.get.io.mem.masks := VecInit(waiting_resp.slice(Ptw57ReqId, Ptw57ReqId + HostWalkSources)).asUInt
   }
-  val mem_arb = Module(new Arbiter(new L2TlbMemReqBundle(), if (HasBitmapCheck) 4 else 3))
+  hptw.io.mem.mask := waiting_resp.apply(l2tlbParams.llptwsize + (if (EnableSv57) 1 + HostWalkSources else 1))
+  if (HasBitmapCheck) {
+    bitmap.get.io.mem.req_mask := waiting_resp.slice(MemReqWidth - (l2tlbParams.llptwsize + (if (EnableSv57) 2 + HostWalkSources else 2)), MemReqWidth)
+  }
+  val mem_arb = Module(new Arbiter(new L2TlbMemReqBundle(), if (HasBitmapCheck) (if (EnableSv57) 5 else 4) else (if (EnableSv57) 4 else 3)))
   mem_arb.io.in(0) <> ptw.io.mem.req
   mem_arb.io.in(1) <> llptw_mem.req
-  mem_arb.io.in(2) <> hptw.io.mem.req
-  if (HasBitmapCheck) {
-    mem_arb.io.in(3) <> bitmap.get.io.mem.req
+  if (EnableSv57) {
+    mem_arb.io.in(2) <> ptw57.get.io.mem.req
+    mem_arb.io.in(3) <> hptw.io.mem.req
+    if (HasBitmapCheck) {
+      mem_arb.io.in(4) <> bitmap.get.io.mem.req
+    }
+  } else {
+    mem_arb.io.in(2) <> hptw.io.mem.req
+    if (HasBitmapCheck) {
+      mem_arb.io.in(3) <> bitmap.get.io.mem.req
+    }
   }
   mem_arb.io.out.ready := mem.a.ready && !flush && !wfiReq
 
@@ -450,6 +554,7 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   val mem_resp_done = refill_helper._3
   val mem_resp_from_llptw = from_llptw(mem.d.bits.source)
   val mem_resp_from_ptw = from_ptw(mem.d.bits.source)
+  val mem_resp_from_ptw57 = if (EnableSv57) from_ptw57(mem.d.bits.source) else false.B
   val mem_resp_from_hptw = from_hptw(mem.d.bits.source)
   val mem_resp_from_bitmap = from_bitmap(mem.d.bits.source)
   when (mem.d.valid) {
@@ -463,7 +568,8 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   // save only one pte for each id
   // (miss queue may can't resp to tlb with low latency, it should have highest priority, but diffcult to design cache)
   val resp_pte = VecInit((0 until (if (HasBitmapCheck) MemReqWidth / 2 else MemReqWidth)).map(i =>
-    if (i == l2tlbParams.llptwsize + 1) {RegEnable(get_part(refill_data_tmp, req_addr_low(i)), 0.U.asTypeOf(get_part(refill_data_tmp, req_addr_low(i))), mem_resp_done && mem_resp_from_hptw) }
+    if (EnableSv57 && i >= Ptw57ReqId && i < Ptw57ReqId + HostWalkSources) {RegEnable(get_part(refill_data_tmp, req_addr_low(i)), 0.U.asTypeOf(get_part(refill_data_tmp, req_addr_low(i))), mem_resp_done && mem_resp_from_ptw57) }
+    else if (i == l2tlbParams.llptwsize + (if (EnableSv57) 1 + HostWalkSources else 1)) {RegEnable(get_part(refill_data_tmp, req_addr_low(i)), 0.U.asTypeOf(get_part(refill_data_tmp, req_addr_low(i))), mem_resp_done && mem_resp_from_hptw) }
     else if (i == l2tlbParams.llptwsize) {RegEnable(get_part(refill_data_tmp, req_addr_low(i)), 0.U.asTypeOf(get_part(refill_data_tmp, req_addr_low(i))), mem_resp_done && mem_resp_from_ptw) }
     else { Mux(llptw_mem.buffer_it(i), get_part(refill_data, req_addr_low(i)), RegEnable(get_part(refill_data, req_addr_low(i)), 0.U.asTypeOf(get_part(refill_data, req_addr_low(i))), llptw_mem.buffer_it(i))) }
     // llptw could not use refill_data_tmp, because enq bypass's result works at next cycle
@@ -472,7 +578,8 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   // save eight ptes for each id when sector tlb
   // (miss queue may can't resp to tlb with low latency, it should have highest priority, but diffcult to design cache)
   val resp_pte_sector = VecInit((0 until (if (HasBitmapCheck) MemReqWidth / 2 else MemReqWidth)).map(i =>
-    if (i == l2tlbParams.llptwsize + 1) {RegEnable(refill_data_tmp, 0.U.asTypeOf(refill_data_tmp), mem_resp_done && mem_resp_from_hptw) }
+    if (EnableSv57 && i >= Ptw57ReqId && i < Ptw57ReqId + HostWalkSources) {RegEnable(refill_data_tmp, 0.U.asTypeOf(refill_data_tmp), mem_resp_done && mem_resp_from_ptw57) }
+    else if (i == l2tlbParams.llptwsize + (if (EnableSv57) 1 + HostWalkSources else 1)) {RegEnable(refill_data_tmp, 0.U.asTypeOf(refill_data_tmp), mem_resp_done && mem_resp_from_hptw) }
     else if (i == l2tlbParams.llptwsize) {RegEnable(refill_data_tmp, 0.U.asTypeOf(refill_data_tmp), mem_resp_done && mem_resp_from_ptw) }
     else { Mux(llptw_mem.buffer_it(i), refill_data, RegEnable(refill_data, 0.U.asTypeOf(refill_data), llptw_mem.buffer_it(i))) }
     // llptw could not use refill_data_tmp, because enq bypass's result works at next cycle
@@ -481,10 +588,13 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   if (HasBitmapCheck) {
     // add bitmap arb
     bitmap.foreach { Bitmap =>
-      val bitmap_arb = Module(new Arbiter(new bitmapReqBundle(), 3))
+      val bitmap_arb = Module(new Arbiter(new bitmapReqBundle(), if (EnableSv57) 4 else 3))
       bitmap_arb.io.in(0) <> ptw.io.bitmap.get.req
       bitmap_arb.io.in(1) <> llptw.io.bitmap.get.req
       bitmap_arb.io.in(2) <> hptw.io.bitmap.get.req
+      if (EnableSv57) {
+        bitmap_arb.io.in(3) <> ptw57.get.io.bitmap.get.req
+      }
       bitmap_arb.io.out.ready := Bitmap.io.req.ready
 
       Bitmap.io.req <> bitmap_arb.io.out
@@ -493,16 +603,26 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
       val bitmapresp_to_llptw = from_llptw(Bitmap.io.resp.bits.id)
       val bitmapresp_to_hptw = from_hptw(Bitmap.io.resp.bits.id)
       val bitmapresp_to_ptw = from_ptw(Bitmap.io.resp.bits.id)
+      val bitmapresp_to_ptw57 = if (EnableSv57) from_ptw57(Bitmap.io.resp.bits.id) else false.B
 
-      Bitmap.io.resp.ready := (llptw.io.bitmap.get.resp.ready && bitmapresp_to_llptw) || (hptw.io.bitmap.get.resp.ready && bitmapresp_to_hptw) || (ptw.io.bitmap.get.resp.ready && bitmapresp_to_ptw)
+      Bitmap.io.resp.ready := (llptw.io.bitmap.get.resp.ready && bitmapresp_to_llptw) || 
+        (hptw.io.bitmap.get.resp.ready && bitmapresp_to_hptw) || 
+        (ptw.io.bitmap.get.resp.ready && bitmapresp_to_ptw) ||
+        (if (EnableSv57) (ptw57.get.io.bitmap.get.resp.ready && bitmapresp_to_ptw57) else false.B)
 
-      // bitmap -> llptw ptw hptw
+      // bitmap -> llptw ptw hptw ptw57
       llptw.io.bitmap.get.resp.valid := Bitmap.io.resp.valid && bitmapresp_to_llptw
       hptw.io.bitmap.get.resp.valid := Bitmap.io.resp.valid && bitmapresp_to_hptw
       ptw.io.bitmap.get.resp.valid := Bitmap.io.resp.valid && bitmapresp_to_ptw
+      if (EnableSv57) {
+        ptw57.get.io.bitmap.get.resp.valid := Bitmap.io.resp.valid && bitmapresp_to_ptw57
+      }
 
-      // add ptw、hptw、llptw with bitmap resp connect
+      // add ptw、hptw、llptw、ptw57 with bitmap resp connect
       ptw.io.bitmap.get.resp.bits := Bitmap.io.resp.bits
+      if (EnableSv57) {
+        ptw57.get.io.bitmap.get.resp.bits := Bitmap.io.resp.bits
+      }
       hptw.io.bitmap.get.resp.bits := Bitmap.io.resp.bits
       llptw.io.bitmap.get.resp.bits := Bitmap.io.resp.bits
 
@@ -524,19 +644,45 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   // mem -> ptw
   ptw.io.mem.resp.valid := mem_resp_done && mem_resp_from_ptw
   ptw.io.mem.resp.bits := resp_pte.apply(l2tlbParams.llptwsize)
+  val hostReadError = Option.when(EnableSv57)(RegInit(VecInit(Seq.fill(HostWalkSources)(false.B))))
+  if (EnableSv57) {
+    when (ptw57.get.io.mem.req.fire) { hostReadError.get(ptw57.get.io.mem.req.bits.id - Ptw57ReqId.U) := false.B }
+    when (mem.d.fire && mem_resp_from_ptw57) {
+      val id = mem.d.bits.source - Ptw57ReqId.U
+      hostReadError.get(id) := hostReadError.get(id) || mem.d.bits.denied || mem.d.bits.corrupt
+    }
+    ptw57.get.io.mem.error := hostReadError.get(mem.d.bits.source - Ptw57ReqId.U) || mem.d.bits.denied || mem.d.bits.corrupt
+  }
+  // mem -> ptw57
+  if (EnableSv57) {
+    ptw57.get.io.mem.resp.valid := mem_resp_done && mem_resp_from_ptw57
+    ptw57.get.io.mem.resp.bits := sel_data(refill_data_tmp.asUInt, req_addr_low(mem.d.bits.source))
+    ptw57.get.io.mem.block := refill_data_tmp.asUInt
+    ptw57.get.io.mem.respId := mem.d.bits.source
+  }
   // mem -> hptw
   hptw.io.mem.resp.valid := mem_resp_done && mem_resp_from_hptw
-  hptw.io.mem.resp.bits := resp_pte.apply(l2tlbParams.llptwsize + 1)
+  hptw.io.mem.resp.bits := resp_pte.apply(l2tlbParams.llptwsize + (if (EnableSv57) 1 + HostWalkSources else 1))
   // mem -> cache
   val refill_from_llptw = mem_resp_from_llptw
   val refill_from_ptw = mem_resp_from_ptw
+  val refill_from_ptw57 = if (EnableSv57) mem_resp_from_ptw57 else false.B
   val refill_from_hptw = mem_resp_from_hptw
-  val refill_level = Mux(refill_from_llptw, 0.U, Mux(refill_from_ptw, RegEnable(ptw.io.refill.level, 0.U, ptw.io.mem.req.fire), RegEnable(hptw.io.refill.level, 0.U, hptw.io.mem.req.fire)))
-  val refill_valid = mem_resp_done && (if (HasBitmapCheck) !mem_resp_from_bitmap else true.B) && !flush && !flush_latch(mem.d.bits.source) && !(from_hptw(mem.d.bits.source) && hptw_bypassed)
+  val refill_level = Mux(refill_from_llptw, 0.U, 
+    Mux(refill_from_ptw, RegEnable(ptw.io.refill.level, 0.U, ptw.io.mem.req.fire), 
+      if (EnableSv57) Mux(refill_from_ptw57, RegEnable(ptw57.get.io.refill.level, 0.U, ptw57.get.io.mem.req.fire), RegEnable(hptw.io.refill.level, 0.U, hptw.io.mem.req.fire)) 
+      else RegEnable(hptw.io.refill.level, 0.U, hptw.io.mem.req.fire)))
+  val ptw57NativeRefill = if (EnableSv57) {
+    RegEnable(ptw57.get.io.refill.nativePwc, false.B, ptw57.get.io.mem.req.fire)
+  } else false.B
+  val refill_valid = (!refill_from_ptw57 || (ptw57NativeRefill && !mem.d.bits.denied && !mem.d.bits.corrupt)) && mem_resp_done && (if (HasBitmapCheck) !mem_resp_from_bitmap else true.B) && !flush && !flush_latch(mem.d.bits.source) && !(from_hptw(mem.d.bits.source) && hptw_bypassed)
 
   cache.io.refill.valid := GatedValidRegNext(refill_valid, false.B)
   cache.io.refill.bits.ptes := refill_data.asUInt
-  cache.io.refill.bits.req_info_dup.map(_ := RegEnable(Mux(refill_from_llptw, llptw_mem.refill, Mux(refill_from_ptw, ptw.io.refill.req_info, hptw.io.refill.req_info)), refill_valid))
+  cache.io.refill.bits.req_info_dup.map(_ := RegEnable(Mux(refill_from_llptw, llptw_mem.refill, 
+    Mux(refill_from_ptw, ptw.io.refill.req_info, 
+      if (EnableSv57) Mux(refill_from_ptw57, ptw57.get.io.refill.req_info, hptw.io.refill.req_info) 
+      else hptw.io.refill.req_info)), refill_valid))
   cache.io.refill.bits.level_dup.map(_ := RegEnable(refill_level, refill_valid))
   cache.io.refill.bits.levelOH(refill_level, refill_valid)
   cache.io.refill.bits.sel_pte_dup.map(_ := RegEnable(sel_data(refill_data_tmp.asUInt, req_addr_low(mem.d.bits.source)), refill_valid))
@@ -592,9 +738,16 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   llptw.io.pmp.resp <> pmp_check(1).resp
   pmp_check(2).req <> hptw.io.pmp.req
   hptw.io.pmp.resp <> pmp_check(2).resp
+
+  if (EnableSv57) {
+    pmp_check(3).req <> ptw57.get.io.pmp.req
+    ptw57.get.io.pmp.resp <> pmp_check(3).resp
+  }
+
   if (HasBitmapCheck) {
-    pmp_check(3).req <> bitmap.get.io.pmp.req
-    bitmap.get.io.pmp.resp <> pmp_check(3).resp
+    val bitmapPmpIndex = if (EnableSv57) 4 else 3
+    pmp_check(bitmapPmpIndex).req <> bitmap.get.io.pmp.req
+    bitmap.get.io.pmp.resp <> pmp_check(bitmapPmpIndex).resp
   }
 
   llptw_out.ready := outReady(llptw_out.bits.req_info.source, outArbMqPort)
@@ -612,7 +765,16 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
 
   ptw.io.hptw.resp.valid := hptw_resp_arb.io.out.valid && hptw_resp_arb.io.out.bits.id === FsmReqID.U
   ptw.io.hptw.resp.bits.h_resp := hptw_resp_arb.io.out.bits.resp
-  llptw.io.hptw.resp.valid := hptw_resp_arb.io.out.valid && hptw_resp_arb.io.out.bits.id =/= FsmReqID.U
+  if (EnableSv57) {
+    ptw57.get.io.hptw.resp.valid := hptw_resp_arb.io.out.valid && hptw_resp_arb.io.out.bits.id === (FsmReqID + 1).U
+    ptw57.get.io.hptw.resp.bits.h_resp := hptw_resp_arb.io.out.bits.resp
+  }
+  val hptwRespToLlptw = if (EnableSv57) {
+    hptw_resp_arb.io.out.bits.id =/= FsmReqID.U && hptw_resp_arb.io.out.bits.id =/= (FsmReqID + 1).U
+  } else {
+    hptw_resp_arb.io.out.bits.id =/= FsmReqID.U
+  }
+  llptw.io.hptw.resp.valid := hptw_resp_arb.io.out.valid && hptwRespToLlptw
   llptw.io.hptw.resp.bits.id := hptw_resp_arb.io.out.bits.id
   llptw.io.hptw.resp.bits.h_resp := hptw_resp_arb.io.out.bits.resp
   hptw_resp_arb.io.out.ready := true.B
@@ -621,7 +783,7 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
 
   // Timing: Maybe need to do some optimization or even add one more cycle
   for (i <- 0 until PtwWidth) {
-    mergeArb(i).in(outArbCachePort).valid := cache.io.resp.valid && cache.io.resp.bits.hit && cache.io.resp.bits.req_info.source===i.U && !cache.io.resp.bits.isHptwReq
+    mergeArb(i).in(outArbCachePort).valid := cache.io.resp.valid && leafCacheHit && cache.io.resp.bits.req_info.source===i.U && !cache.io.resp.bits.isHptwReq
     mergeArb(i).in(outArbCachePort).bits.s2xlate := cache.io.resp.bits.req_info.s2xlate
     mergeArb(i).in(outArbCachePort).bits.s1 := cache.io.resp.bits.stage1
     mergeArb(i).in(outArbCachePort).bits.s2 := cache.io.resp.bits.toHptw.resp
@@ -629,6 +791,12 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
     mergeArb(i).in(outArbFsmPort).bits.s2xlate := ptw.io.resp.bits.s2xlate
     mergeArb(i).in(outArbFsmPort).bits.s1 := ptw.io.resp.bits.resp
     mergeArb(i).in(outArbFsmPort).bits.s2 := ptw.io.resp.bits.h_resp
+    if (EnableSv57) {
+      mergeArb(i).in(outArbPtw57Port).valid := ptw57.get.io.resp.valid && ptw57LeafReady && ptw57.get.io.resp.bits.source===i.U
+      mergeArb(i).in(outArbPtw57Port).bits.s2xlate := ptw57.get.io.resp.bits.s2xlate
+      mergeArb(i).in(outArbPtw57Port).bits.s1 := ptw57.get.io.resp.bits.resp
+      mergeArb(i).in(outArbPtw57Port).bits.s2 := ptw57.get.io.resp.bits.h_resp
+    }
     mergeArb(i).in(outArbMqPort).valid := llptw_out.valid && llptw_out.bits.req_info.source===i.U
     mergeArb(i).in(outArbMqPort).bits.s2xlate := llptw_out.bits.req_info.s2xlate
     mergeArb(i).in(outArbMqPort).bits.s1 := Mux(
@@ -733,7 +901,7 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
     ptw_sector_resp.entry.pbmt := pte.entry(OHToUInt(pte.pteidx)).pbmt
     ptw_sector_resp.entry.n.map(_ := pte.entry(OHToUInt(pte.pteidx)).n.getOrElse(0.U))
     ptw_sector_resp.entry.perm.map(_ := pte.entry(OHToUInt(pte.pteidx)).perm.getOrElse(0.U.asTypeOf(new PtePermBundle)))
-    ptw_sector_resp.entry.level.map(_ := pte.entry(OHToUInt(pte.pteidx)).level.getOrElse(0.U(log2Up(Level + 1).W)))
+    ptw_sector_resp.entry.level.map(_ := pte.entry(OHToUInt(pte.pteidx)).level.getOrElse(0.U.asTypeOf(UInt(log2Up(Level + 1).W))))
     ptw_sector_resp.entry.prefetch := pte.entry(OHToUInt(pte.pteidx)).prefetch
     ptw_sector_resp.entry.v := pte.entry(OHToUInt(pte.pteidx)).v
     ptw_sector_resp.af := pte.entry(OHToUInt(pte.pteidx)).af
@@ -784,7 +952,7 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   // print configs
   println(s"${l2tlbParams.name}: a ptw, a llptw with size ${l2tlbParams.llptwsize}, miss queue size ${MissQueueSize} l2:${l2tlbParams.l2Size} fa l1: nSets ${l2tlbParams.l1nSets} nWays ${l2tlbParams.l1nWays} l0: ${l2tlbParams.l0nSets} nWays ${l2tlbParams.l0nWays} blockBytes:${l2tlbParams.blockBytes}")
 
-  val perfEvents  = Seq(llptw, cache, ptw).flatMap(_.getPerfEvents)
+  val perfEvents  = Seq(llptw, cache, ptw) ++ (if (EnableSv57) Seq(ptw57.get) else Seq()) flatMap(_.getPerfEvents)
   generatePerfEvent()
 
   val isWriteL1TlbTable = Constantin.createRecord(s"isWriteL1TlbTable$hartId")
@@ -816,16 +984,28 @@ class L2TLBImp(outer: L2TLB)(implicit p: Parameters) extends PtwModule(outer) wi
   val isWritePTWTable = Constantin.createRecord(s"isWritePTWTable$hartId")
   val PTWTable = ChiselDB.createTable(s"PTW_hart$hartId", new PTWDB)
   val PTWReqDB, PTWRespDB, LLPTWReqDB, LLPTWRespDB = Wire(new PTWDB)
+  val PTW57ReqDB = WireDefault(0.U.asTypeOf(new PTWDB))
+  val PTW57RespDB = WireDefault(0.U.asTypeOf(new PTWDB))
   PTWReqDB.vpn := ptw.io.req.bits.req_info.vpn
   PTWReqDB.source := ptw.io.req.bits.req_info.source
   PTWRespDB.vpn := ptw.io.refill.req_info.vpn
   PTWRespDB.source := ptw.io.refill.req_info.source
+  if (EnableSv57) {
+    PTW57ReqDB.vpn := ptw57.get.io.req.bits.req_info.vpn
+    PTW57ReqDB.source := ptw57.get.io.req.bits.req_info.source
+    PTW57RespDB.vpn := ptw57.get.io.refill.req_info.vpn
+    PTW57RespDB.source := ptw57.get.io.refill.req_info.source
+  }
   LLPTWReqDB.vpn := llptw.io.in.bits.req_info.vpn
   LLPTWReqDB.source := llptw.io.in.bits.req_info.source
   LLPTWRespDB.vpn := llptw.io.mem.refill.vpn
   LLPTWRespDB.source := llptw.io.mem.refill.source
   PTWTable.log(PTWReqDB, isWritePTWTable.orR && ptw.io.req.fire, "PTWReq", clock, reset)
   PTWTable.log(PTWRespDB, isWritePTWTable.orR && ptw.io.mem.resp.fire, "PTWResp", clock, reset)
+  if (EnableSv57) {
+    PTWTable.log(PTW57ReqDB, isWritePTWTable.orR && ptw57.get.io.req.fire, "PTW57Req", clock, reset)
+    PTWTable.log(PTW57RespDB, isWritePTWTable.orR && ptw57.get.io.mem.resp.fire, "PTW57Resp", clock, reset)
+  }
   PTWTable.log(LLPTWReqDB, isWritePTWTable.orR && llptw.io.in.fire, "LLPTWReq", clock, reset)
   PTWTable.log(LLPTWRespDB, isWritePTWTable.orR && llptw.io.mem.resp.fire, "LLPTWResp", clock, reset)
 

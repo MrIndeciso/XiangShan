@@ -248,6 +248,8 @@ class CSR(cfg: FuConfig)(implicit p: Parameters) extends FuncUnit(cfg)
   val tlb = Wire(new TlbCsrBundle)
   tlb.satp.changed  := csrMod.io.tlb.satpASIDChanged
   tlb.satp.mode     := csrMod.io.tlb.satp.MODE.asUInt
+  tlb.revimapRoot57.foreach(_ := csrMod.io.tlb.revimapRoot57.get)
+  tlb.ecpt.foreach(_ := csrMod.io.tlb.ecpt.get)
   tlb.satp.asid     := csrMod.io.tlb.satp.ASID.asUInt
   tlb.satp.ppn      := csrMod.io.tlb.satp.PPN.asUInt
   tlb.vsatp.changed := csrMod.io.tlb.vsatpASIDChanged

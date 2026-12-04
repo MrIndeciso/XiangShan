@@ -533,6 +533,25 @@ class FpgaDefaultConfig(n: Int = 1) extends Config(
   })
 )
 
+/** The five experiments differ only in host translation parameters. */
+class RevimapExperimentConfig(bits: Int, revimap: Boolean, ecpt: Boolean, n: Int = 1, pageBits: Int = 21) extends Config(
+  (new FpgaDefaultConfig(n)).alter((site, here, up) => {
+    case XSTileKey => up(XSTileKey).map(_.copy(
+      HostVAddrBits = bits, EnableSv57 = bits >= 57,
+      EnableRevimap = revimap, EnableEcpt = ecpt, RevimapPageBits = pageBits
+    ))
+  })
+)
+class Radix48FpgaConfig(n: Int = 1) extends RevimapExperimentConfig(48, false, false, n)
+class Radix57FpgaConfig(n: Int = 1) extends RevimapExperimentConfig(57, false, false, n)
+class Revimap57FpgaConfig(n: Int = 1) extends RevimapExperimentConfig(57, true, false, n)
+class Radix64FpgaConfig(n: Int = 1) extends RevimapExperimentConfig(64, false, false, n)
+class Revimap64EcptFpgaConfig(n: Int = 1) extends RevimapExperimentConfig(64, true, true, n)
+
+// The 55-bit region retains Sv57 support and its 57-bit CPU address datapath.
+class Revimap55_64kFpgaConfig(n: Int = 1) extends RevimapExperimentConfig(57, true, false, n, 16)
+class Revimap64Ecpt64kFpgaConfig(n: Int = 1) extends RevimapExperimentConfig(64, true, true, n, 16)
+
 class FpgaDiffDefaultConfig(n: Int = 1) extends Config(
   (L3CacheConfig("3MB", inclusive = false, banks = 1, ways = 6)
     ++ L2CacheConfig("1MB", inclusive = true, banks = 4)

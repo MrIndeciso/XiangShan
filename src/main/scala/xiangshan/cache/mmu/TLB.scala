@@ -58,6 +58,29 @@ class TLB(Width: Int, nRespDups: Int = 1, Block: Seq[Boolean], q: TLBParameters)
   val pmp = io.pmp
   val refill_to_mem = io.refill_to_mem
 
+  // Simulation-only instrumentation, enabled explicitly at elaboration. It does
+  // not change translation handshakes or the FPGA synthesis configurations.
+  if (sys.env.get("REVIMAP_LATENCY_TRACE").contains("1")) {
+    val measurementCycle = RegInit(0.U(64.W))
+    measurementCycle := measurementCycle + 1.U
+    for (i <- 0 until Width) {
+      val isTarget = req(i).bits.vaddr(47, 39) === 128.U || req(i).bits.vaddr(47, 39) === 192.U
+      // iTLB does not populate fullva. Track the accepted virtual address
+      // with the same enable as req_out, for instruction and data ports.
+      val responseVa = RegEnable(req(i).bits.vaddr, req(i).fire)
+      val responseTarget = responseVa(47, 39) === 128.U || responseVa(47, 39) === 192.U
+      when (req(i).fire && isTarget) {
+        printf(p"XLAT L1_REQ name=${q.name} fetch=${q.fetchi.B} port=${i.U} cycle=$measurementCycle va=0x${Hexadecimal(req(i).bits.vaddr)} cmd=${req(i).bits.cmd} kill=${req(i).bits.kill} bypass=${req(i).bits.no_translate}\n")
+      }
+      when (resp(i).valid && responseTarget) {
+        printf(p"XLAT L1_RESP name=${q.name} fetch=${q.fetchi.B} port=${i.U} cycle=$measurementCycle va=0x${Hexadecimal(responseVa)} ready=${resp(i).ready} miss=${resp(i).bits.miss} pa=0x${Hexadecimal(resp(i).bits.paddr(0))} pf=${resp(i).bits.excp(0).pf.asUInt} af=${resp(i).bits.excp(0).af.asUInt}\n")
+      }
+    }
+    when (io.sfence.valid) {
+      printf(p"XLAT L1_FENCE name=${q.name} cycle=$measurementCycle va=0x${Hexadecimal(io.sfence.bits.addr)} rs1=${io.sfence.bits.rs1} rs2=${io.sfence.bits.rs2}\n")
+    }
+  }
+
   /** Sfence.vma & Svinval
     * Sfence.vma will 1. flush old entries 2. flush inflight 3. flush pipe
     * Svinval will 1. flush old entries 2. flush inflight
@@ -118,14 +141,16 @@ class TLB(Width: Int, nRespDups: Int = 1, Block: Seq[Boolean], q: TLBParameters)
 
   val Sv39Enable = csr.satp.mode === 8.U
   val Sv48Enable = csr.satp.mode === 9.U
+  val Sv57Enable = EnableSv57.B && (csr.satp.mode === 10.U || csr.satp.mode === 12.U)
+  val Sv64Enable = (HostVAddrBits == 64).B && (csr.satp.mode === 11.U || csr.satp.mode === 13.U)
   val Sv39vsEnable = csr.vsatp.mode === 8.U
   val Sv48vsEnable = csr.vsatp.mode === 9.U
   val Sv39x4Enable = csr.hgatp.mode === 8.U
   val Sv48x4Enable = csr.hgatp.mode === 9.U
 
   val vmEnable = (0 until Width).map(i => !(isHyperInst(i) || virt_out(i)) && (
-    if (EnbaleTlbDebug) (Sv39Enable || Sv48Enable)
-    else (Sv39Enable || Sv48Enable) && (mode(i) < ModeM))
+    if (EnbaleTlbDebug) (Sv39Enable || Sv48Enable || Sv57Enable || Sv64Enable)
+    else (Sv39Enable || Sv48Enable || Sv57Enable || Sv64Enable) && (mode(i) < ModeM))
   )
   val s2xlateEnable = (0 until Width).map(i =>
     (isHyperInst(i) || virt_out(i)) &&
@@ -143,8 +168,8 @@ class TLB(Width: Int, nRespDups: Int = 1, Block: Seq[Boolean], q: TLBParameters)
     resp(i).bits.fullva := RegEnable(EffectiveVa(i), req(i).valid)
   }
   val prevmEnable = (0 until Width).map(i => !(virt_in || req_in(i).bits.hyperinst) && (
-    if (EnbaleTlbDebug) (Sv39Enable || Sv48Enable)
-    else (Sv39Enable || Sv48Enable) && (premode(i) < ModeM))
+    if (EnbaleTlbDebug) (Sv39Enable || Sv48Enable || Sv57Enable || Sv64Enable)
+    else (Sv39Enable || Sv48Enable || Sv57Enable || Sv64Enable) && (premode(i) < ModeM))
   )
   val pres2xlateEnable = (0 until Width).map(i =>
     (virt_in || req_in(i).bits.hyperinst) &&
@@ -189,6 +214,7 @@ class TLB(Width: Int, nRespDups: Int = 1, Block: Seq[Boolean], q: TLBParameters)
     }
 
     val pf48 = SignExt(EffectiveVa(i)(47, 0), XLEN) =/= EffectiveVa(i)
+    val pf57 = SignExt(EffectiveVa(i)(56, 0), XLEN) =/= EffectiveVa(i)
     val pf39 = SignExt(EffectiveVa(i)(38, 0), XLEN) =/= EffectiveVa(i)
     val gpf48 = EffectiveVa(i)(XLEN - 1, 48 + 2) =/= 0.U
     val gpf39 = EffectiveVa(i)(XLEN - 1, 39 + 2) =/= 0.U
@@ -208,7 +234,10 @@ class TLB(Width: Int, nRespDups: Int = 1, Block: Seq[Boolean], q: TLBParameters)
             prepf(i) := pf39
           }
         } .otherwise { // noS2xlate
-          when (Sv48Enable) {
+          when (Sv57Enable) {
+            prepf(i) := Mux(csr.satp.mode === 12.U,
+              SignExt(EffectiveVa(i)(RevimapMiddleBits - 1, 0), XLEN) =/= EffectiveVa(i), pf57)
+          } .elsewhen (Sv48Enable) {
             prepf(i) := pf48
           } .elsewhen (Sv39Enable) {
             prepf(i) := pf39
